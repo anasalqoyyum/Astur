@@ -163,6 +163,9 @@ pub struct Config {
     pub tray_icon: bool,
     /// Register/remove Astur in HKCU\...\CurrentVersion\Run so it launches on sign-in.
     pub auto_launch: bool,
+    /// True when `auto_launch` was explicitly present in the parsed config file.
+    /// Absent configs leave any user-created Run entry untouched.
+    pub auto_launch_set: bool,
     /// Check GitHub releases for newer versions: off | notify | install.
     pub auto_update: String,
     /// GitHub `owner/repo` checked when `auto_update` is enabled.
@@ -1332,6 +1335,7 @@ impl Config {
             config_folder: "appdata".to_string(),
             tray_icon: true,
             auto_launch: false,
+            auto_launch_set: false,
             auto_update: "off".to_string(),
             auto_update_repo: "Page011/Astur".to_string(),
             pause_hotkey: "MOD+SHIFT+P".to_string(),
@@ -1983,7 +1987,7 @@ config_folder = appdata
 tray_icon = true
 # Launch Astur automatically when you sign in to Windows (manages the current
 # exe path in HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).  bool
-auto_launch = false
+# auto_launch = false
 # Check GitHub releases for updates.
 #   off     = never check (default; also accepts false)
 #   notify  = check on startup and every 24 h, prompt when a newer release exists
@@ -3464,8 +3468,11 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.config_folder = m
                 }
             }
-            "tray_icon" | "show_tray_icon" => c.tray_icon = parse_bool(v),
-            "auto_launch" | "autostart" | "start_at_login" => c.auto_launch = parse_bool(v),
+            "tray_icon" => c.tray_icon = parse_bool(v),
+            "auto_launch" => {
+                c.auto_launch = parse_bool(v);
+                c.auto_launch_set = true;
+            }
             "auto_update" => {
                 if let Some(mode) = parse_auto_update(v) {
                     c.auto_update = mode.to_string();
@@ -3999,6 +4006,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         config_folder,
         tray_icon,
         auto_launch,
+        auto_launch_set,
         auto_update,
         auto_update_repo,
         pause_hotkey,
@@ -4156,7 +4164,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: popup_font_name, popup_font_size, popup_font_weight, popup_radius);
     diff!(live: popup_border_width, popup_opacity, popup_bg, popup_fg, popup_muted);
     diff!(live: popup_accent, popup_accent_fg, popup_border);
-    diff!(live: launcher_enabled, launcher_width, launcher_wide_width, launcher_height);
+    diff!(live: launcher_width, launcher_wide_width, launcher_height);
     diff!(live: launcher_row_height, launcher_padding, launcher_selection_radius);
     diff!(live: launcher_placement, launcher_source_files, launcher_source_calc);
     diff!(live: launcher_source_web, launcher_source_windows, launcher_source_clipboard);
@@ -4172,7 +4180,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);
-    diff!(live: tray_icon, auto_launch, auto_update, auto_update_repo);
+    diff!(live: tray_icon, auto_launch, auto_launch_set, auto_update, auto_update_repo);
     diff!(live: pause_hotkey, auto_pause_fullscreen);
     diff!(live: ignore_classes, float_classes, key_focus_next, key_focus_prev);
     diff!(live: key_shrink_master, key_grow_master, key_promote_master);
@@ -6846,10 +6854,19 @@ floating = true"
         let d = Config::defaults();
         assert!(d.tray_icon);
         assert!(!d.auto_launch);
+        assert!(!d.auto_launch_set);
         assert_eq!(d.auto_update, "off");
         assert_eq!(d.auto_update_repo, "Page011/Astur");
         assert_eq!(d.pause_hotkey, "MOD+SHIFT+P");
         assert!(!d.auto_pause_fullscreen);
+
+        let omitted = parse_text("tray_icon = true");
+        assert!(!omitted.auto_launch);
+        assert!(!omitted.auto_launch_set);
+
+        let explicit_off = parse_text("auto_launch = false");
+        assert!(!explicit_off.auto_launch);
+        assert!(explicit_off.auto_launch_set);
 
         let c = parse_text(
             "tray_icon = false
@@ -6863,6 +6880,7 @@ auto_pause_fullscreen = true
         assert!(c.unknown_keys.is_empty());
         assert!(!c.tray_icon);
         assert!(c.auto_launch);
+        assert!(c.auto_launch_set);
         assert_eq!(c.auto_update, "notify");
         assert_eq!(c.auto_update_repo, "anasalqoyyum/Astur");
         assert_eq!(c.pause_hotkey, "CTRL+ALT+P");

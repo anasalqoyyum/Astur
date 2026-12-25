@@ -42,7 +42,9 @@ Download from the [latest release](https://github.com/Page011/Astur/releases/lat
   `rsb.exe` from the same release next to it for RSB; without it Astur shows its
   own bar.
 
-Quit: right-click the tray icon > **Quit**.
+Quit: right-click the tray icon > **Quit**. If you hide the tray icon with
+`tray_icon = false` in `astur.conf`, set `tray_icon = true` (hot-reloads the
+icon back without restarting) before clicking **Quit**.
 
 ## Keys
 
@@ -68,8 +70,8 @@ Every other key and option is in Settings, and commented in `astur.conf`.
 
 | Key | Default | Description |
 |---|---|---|
-| `tray_icon` | `true` | Show the tray icon (`false` hides it while Astur keeps running; alias: `show_tray_icon`). Hot-reloaded. |
-| `auto_launch` | `false` | Start Astur at Windows sign-in via `HKCU\...\Run` (aliases: `autostart`, `start_at_login`). Hot-reloaded. |
+| `tray_icon` | `true` | Show the tray icon (`false` hides it while Astur keeps running). Hot-reloaded. |
+| `auto_launch` | `false` | Start Astur at Windows sign-in via `HKCU\...\Run`. Hot-reloaded. |
 | `auto_update` | `off` | Check GitHub releases on startup and every 24 h: `off` (`false`), `notify` (prompt to install), or `install` (`true`, silent install for both portable and installer builds). |
 | `auto_update_repo` | `Page011/Astur` | GitHub `owner/repo` checked when `auto_update` is enabled. Run `astur.exe --check-update` to check on demand. |
 | `pause_hotkey` | `MOD+SHIFT+P` | Toggle game mode (passes all input including Left Alt through to apps and suspends tiling; press again to resume; empty disables). |

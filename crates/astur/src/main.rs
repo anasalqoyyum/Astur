@@ -42,9 +42,9 @@ use layout::{
 use windows::core::{w, PCWSTR};
 use windows::core::{IUnknown, Interface, GUID};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL, HANDLE,
-    HINSTANCE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT, SIZE,
-    SYSTEMTIME, WPARAM,
+    CloseHandle, FreeLibrary, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL,
+    HANDLE, HINSTANCE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT,
+    SIZE, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, CombineRgn, CreateBitmap, CreateCompatibleBitmap,
@@ -89,7 +89,7 @@ use windows::Win32::System::DataExchange::{
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
     RemoveClipboardFormatListener, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
@@ -97,9 +97,9 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
-    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Search::{
     IAccessor, ICommand, ICommandText, IDBCreateCommand, IDBCreateSession, IDBInitialize,
@@ -123,12 +123,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
-    SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, ShellExecuteExW, ShellExecuteW,
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS,
-    SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
-    SHIL_LARGE, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    BHID_EnumItems, FOLDERID_Startup, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderPath,
+    ShellExecuteExW, ShellExecuteW, Shell_NotifyIconW, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_FLAGS,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_LARGE, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
@@ -16214,6 +16215,8 @@ fn stats_worker() {
             continue;
         }
         if !STATS_ON.load(Ordering::Relaxed) {
+            prev_idle = 0;
+            prev_total = 0;
             prev_net = None;
             next_poll = now + std::time::Duration::from_millis(500);
             continue;
@@ -19808,70 +19811,83 @@ fn bar_shows(cfg: &Config, w: &str) -> bool {
             .any(|z| z.iter().any(|x| x == w))
 }
 
+/// Which legacy bar stat workers should stay active for `cfg`.
+fn bar_stats_flags(cfg: &Config) -> (bool, bool, bool, bool) {
+    let active = legacy_bar(cfg) && cfg.bar_height > 0;
+    let net = active && cfg.bar_show_net;
+    let vol = active && cfg.bar_show_volume;
+    let media = active && cfg.media_enabled && cfg.bar_show_media;
+    let stats = active
+        && (cfg.bar_show_cpu
+            || cfg.bar_show_mem
+            || cfg.bar_show_battery
+            || cfg.bar_show_net
+            || cfg.bar_show_volume
+            || (cfg.media_enabled && cfg.bar_show_media));
+    (net, vol, media, stats)
+}
+
+/// Serializes `apply_bar_statics` across `config_watcher` and `rsb_give_up`
+/// so an outer call cannot overwrite fallback flags applied by `rsb_give_up`.
+static BAR_STATICS_LOCK: Mutex<()> = Mutex::new(());
+
 /// Push the config values the bar paint path and stats worker read from atomics
 /// (so they need no Config in hand). Call at startup and on every reload.
 fn apply_bar_statics(cfg: &Config) {
-    BAR_HEIGHT.store(
-        if legacy_bar(cfg) {
-            cfg.bar_height as isize
-        } else {
-            0
-        },
-        Ordering::Relaxed,
-    );
-    rsb_want(cfg.bar_choice() == config::StatusBar::Rsb, cfg.yasb_port);
-    BAR_BOTTOM.store(cfg.bar_bottom, Ordering::Relaxed);
-    BAR_FONT_SIZE.store(cfg.bar_font_size as isize, Ordering::Relaxed);
-    BAR_PADDING.store(cfg.bar_padding as isize, Ordering::Relaxed);
-    BAR_CELL.store(cfg.bar_workspace_width as isize, Ordering::Relaxed);
-    BAR_ICON_PX_CFG.store(cfg.bar_icon_size, Ordering::Relaxed);
-    BAR_WIDGET_GAP_CFG.store(cfg.bar_widget_gap, Ordering::Relaxed);
-    *BAR_FONT_NAME.lock().unwrap() = cfg.bar_font_name.clone();
-    BAR_FONT_WEIGHT.store(cfg.bar_font_weight as isize, Ordering::Relaxed);
-    BAR_FLOATING.store(cfg.effective_bar_shape() == "floating", Ordering::Relaxed);
-    BAR_MARGIN.store(cfg.bar_margin as isize, Ordering::Relaxed);
-    BAR_RADIUS.store(cfg.bar_radius as isize, Ordering::Relaxed);
-    BAR_AUTOHIDE.store(cfg.bar_autohide, Ordering::Relaxed);
-    BAR_WHEEL_WS.store(cfg.bar_wheel_ws, Ordering::Relaxed);
-    let bar_active = legacy_bar(cfg) && cfg.bar_height > 0;
-    NET_ON.store(bar_active && cfg.bar_show_net, Ordering::Relaxed);
-    VOL_ON.store(bar_active && cfg.bar_show_volume, Ordering::Relaxed);
-    MEDIA_ON.store(
-        bar_active && cfg.media_enabled && cfg.bar_show_media,
-        Ordering::Relaxed,
-    );
-    STATS_ON.store(
-        bar_active
-            && (cfg.bar_show_cpu
-                || cfg.bar_show_mem
-                || cfg.bar_show_battery
-                || cfg.bar_show_net
-                || cfg.bar_show_volume
-                || (cfg.media_enabled && cfg.bar_show_media)),
-        Ordering::Relaxed,
-    );
-    let listed = |w: &str| bar_shows(cfg, w);
-    DISK_ON.store(listed("disk"), Ordering::Relaxed);
-    KBD_ON.store(listed("keyboard"), Ordering::Relaxed);
-    *DISK_ROOT.lock().unwrap() = cfg.bar_disk_drive.clone();
-    let custom = listed("custom") && !cfg.bar_custom_command.trim().is_empty();
-    // custom_command runs on a timer with no click: run as admin, writing
-    // navbar.conf would be admin code execution for any unelevated program.
-    // It needs stdout, which the unelevated route (Explorer) cannot return.
-    let refused = custom && unsafe { uac_elevated() };
-    if refused {
-        log_info!("custom widget off: Astur runs as administrator and custom_command comes from a file any unelevated program can write");
+    {
+        let _guard = BAR_STATICS_LOCK.lock().unwrap();
+        BAR_HEIGHT.store(
+            if legacy_bar(cfg) {
+                cfg.bar_height as isize
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
+        BAR_BOTTOM.store(cfg.bar_bottom, Ordering::Relaxed);
+        BAR_FONT_SIZE.store(cfg.bar_font_size as isize, Ordering::Relaxed);
+        BAR_PADDING.store(cfg.bar_padding as isize, Ordering::Relaxed);
+        BAR_CELL.store(cfg.bar_workspace_width as isize, Ordering::Relaxed);
+        BAR_ICON_PX_CFG.store(cfg.bar_icon_size, Ordering::Relaxed);
+        BAR_WIDGET_GAP_CFG.store(cfg.bar_widget_gap, Ordering::Relaxed);
+        *BAR_FONT_NAME.lock().unwrap() = cfg.bar_font_name.clone();
+        BAR_FONT_WEIGHT.store(cfg.bar_font_weight as isize, Ordering::Relaxed);
+        BAR_FLOATING.store(cfg.effective_bar_shape() == "floating", Ordering::Relaxed);
+        BAR_MARGIN.store(cfg.bar_margin as isize, Ordering::Relaxed);
+        BAR_RADIUS.store(cfg.bar_radius as isize, Ordering::Relaxed);
+        BAR_AUTOHIDE.store(cfg.bar_autohide, Ordering::Relaxed);
+        BAR_WHEEL_WS.store(cfg.bar_wheel_ws, Ordering::Relaxed);
+        let (net_on, vol_on, media_on, stats_on) = bar_stats_flags(cfg);
+        NET_ON.store(net_on, Ordering::Relaxed);
+        VOL_ON.store(vol_on, Ordering::Relaxed);
+        MEDIA_ON.store(media_on, Ordering::Relaxed);
+        STATS_ON.store(stats_on, Ordering::Relaxed);
+        let listed = |w: &str| bar_shows(cfg, w);
+        DISK_ON.store(listed("disk"), Ordering::Relaxed);
+        KBD_ON.store(listed("keyboard"), Ordering::Relaxed);
+        *DISK_ROOT.lock().unwrap() = cfg.bar_disk_drive.clone();
+        let custom = listed("custom") && !cfg.bar_custom_command.trim().is_empty();
+        // custom_command runs on a timer with no click: run as admin, writing
+        // navbar.conf would be admin code execution for any unelevated program.
+        // It needs stdout, which the unelevated route (Explorer) cannot return.
+        let refused = custom && unsafe { uac_elevated() };
+        if refused {
+            log_info!("custom widget off: Astur runs as administrator and custom_command comes from a file any unelevated program can write");
+        }
+        CUSTOM_ON.store(custom && !refused, Ordering::Relaxed);
+        *CUSTOM_CMD.lock().unwrap() = cfg.bar_custom_command.clone();
+        CUSTOM_EVERY.store(cfg.bar_custom_interval, Ordering::Relaxed);
+        BAR_MON_MASK.store(cfg.bar_monitor_mask(), Ordering::Relaxed);
+        BAR_SECONDS.store(
+            listed("clock") && cfg.bar_show_clock && cfg.bar_clock_format.contains("ss"),
+            Ordering::Relaxed,
+        );
+        *SLOW_WAKE.0.lock().unwrap() = true;
+        SLOW_WAKE.1.notify_one();
     }
-    CUSTOM_ON.store(custom && !refused, Ordering::Relaxed);
-    *CUSTOM_CMD.lock().unwrap() = cfg.bar_custom_command.clone();
-    CUSTOM_EVERY.store(cfg.bar_custom_interval, Ordering::Relaxed);
-    BAR_MON_MASK.store(cfg.bar_monitor_mask(), Ordering::Relaxed);
-    BAR_SECONDS.store(
-        listed("clock") && cfg.bar_show_clock && cfg.bar_clock_format.contains("ss"),
-        Ordering::Relaxed,
-    );
-    *SLOW_WAKE.0.lock().unwrap() = true;
-    SLOW_WAKE.1.notify_one();
+    // Signal RSB after storing the statics above so an immediate `rsb_give_up`
+    // fallback always runs after this call instead of racing with it.
+    rsb_want(cfg.bar_choice() == config::StatusBar::Rsb, cfg.yasb_port);
 }
 
 /// Startup config load. A file that exists but cannot be read is usually an
@@ -20071,7 +20087,7 @@ fn config_dir_notifier(dir: std::path::PathBuf, names: Vec<String>) {
 /// config takes effect without restarting Astur. `unread` = startup could not
 /// read them and is running on defaults: treat the files as changed so the
 /// first check tries again instead of waiting for the user's next save.
-fn config_watcher(unread: bool) {
+fn config_watcher(mut unread: bool) {
     use std::time::SystemTime;
     let wm = config_path("ASTUR_CONFIG", "astur.conf");
     let nav = config_path("ASTUR_NAVBAR", "navbar.conf");
@@ -20157,6 +20173,7 @@ fn config_watcher(unread: bool) {
         };
         last = seen;
         failed = None;
+        let recovered = std::mem::replace(&mut unread, false);
         // Diff before apply_theme overwrites UI_CFG (the last applied config),
         // so only the subsystems a save actually touched are redone: a colour
         // edit no longer re-enumerates the launcher or rebuilds the bars. The
@@ -20169,6 +20186,9 @@ fn config_watcher(unread: bool) {
                 config::reload_groups(old, &cfg)
             });
         if groups.is_empty() {
+            if recovered {
+                maybe_sync_auto_launch(&cfg);
+            }
             log_debug!("config file rewritten with identical settings — nothing to reload");
             continue;
         }
@@ -20179,7 +20199,7 @@ fn config_watcher(unread: bool) {
         apply_hook_config(&cfg);
         apply_theme(&cfg);
         apply_bar_statics(&cfg);
-        sync_auto_launch_async(cfg.auto_launch);
+        maybe_sync_auto_launch(&cfg);
         notify_update_config_changed();
         let launcher = LAUNCHER_HWND.load(Ordering::Relaxed);
         if launcher != 0 && groups.launcher {
@@ -24430,16 +24450,34 @@ unsafe extern "system" fn launcher_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPAR
                 }
                 LA_CLIP_WATCH => clip_watch_sync(h),
                 LA_REFRESH => {
+                    let sizes = launcher_icon_sizes();
                     if !LAUNCHER_ENABLED.load(Ordering::Relaxed) {
-                        let mut st = LAUNCHER_STATE.lock().unwrap();
-                        st.all.clear();
-                        st.filtered.clear();
-                        st.loaded = false;
+                        let switcher_open = {
+                            let mut st = LAUNCHER_STATE.lock().unwrap();
+                            st.all.clear();
+                            st.loaded = false;
+                            // Preserve active Alt+Tab window-picker rows: the switcher
+                            // shares `LauncherState.filtered` even when `launcher_enabled = false`.
+                            if !st.window_only {
+                                st.filtered.clear();
+                                st.sel = 0;
+                                st.scroll = 0;
+                            }
+                            st.window_only
+                        };
+                        // Still drop obsolete icon sizes and app icons while keeping
+                        // stamp-0 handles (switcher exes, UWP ids) at active sizes.
+                        ICON_CACHE.lock().unwrap().retain_live(
+                            |_, px, stamp| sizes.contains(&px) && stamp == 0,
+                            |icon| release_launcher_icon(icon),
+                        );
+                        if switcher_open {
+                            let _ = InvalidateRect(h, None, BOOL(0));
+                        }
                         return LRESULT(0);
                     }
                     let apps = launcher_enumerate();
                     let n = apps.len();
-                    let sizes = launcher_icon_sizes();
                     {
                         let mut st = LAUNCHER_STATE.lock().unwrap();
                         st.all = apps;
@@ -25180,7 +25218,7 @@ unsafe fn apply_config_full(cfg: Config) {
     }
     // Full, never diffed: an explicit reload (IPC, system menu, extra hotkey)
     // is the user's recovery tool for windows left mis-styled.
-    sync_auto_launch_async(cfg.auto_launch);
+    maybe_sync_auto_launch(&cfg);
     notify_update_config_changed();
     push_cmd(Cmd::Reload(Box::new(cfg), true));
     let hm = MARKER_HWND.load(Ordering::Relaxed);
@@ -26277,16 +26315,99 @@ unsafe fn tray_remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+/// Resolve `notepad.exe` from System32 so a planted `notepad.exe` beside a
+/// portable binary (e.g. Downloads) cannot shadow the system editor.
+fn notepad_exe() -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        return "notepad.exe".into();
+    }
+    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("notepad.exe")
+}
+
+/// Create `cfg_path` with `default_config_text()` only if it does not already
+/// exist. Uses `create_new(true)` so concurrent Settings clicks cannot race
+/// and overwrite edits the user already saved.
+fn ensure_config_file(cfg_path: &std::path::Path) {
+    if let Some(parent) = cfg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(cfg_path)
+    {
+        let _ = std::io::Write::write_all(&mut file, config::default_config_text().as_bytes());
+    }
+}
+
+const ASSOCF_INIT_IGNOREUNKNOWN: u32 = 0x0000_0400;
+const ASSOCSTR_COMMAND: i32 = 1;
+const ASSOCSTR_FRIENDLYAPPNAME: i32 = 4;
+const ASSOCSTR_DELEGATEEXECUTE: i32 = 18;
+
+/// Evaluate whether `path`'s extension has a registered `open` handler using
+/// an injected `AssocQueryStringW`-like probe `(dot_ext, assocstr) -> (hr, len)`.
+fn has_associated_app_with(
+    path: &std::path::Path,
+    mut query: impl FnMut(&str, i32) -> (i32, u32),
+) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let dot_ext = format!(".{ext}");
+    [
+        ASSOCSTR_COMMAND,
+        ASSOCSTR_DELEGATEEXECUTE,
+        ASSOCSTR_FRIENDLYAPPNAME,
+    ]
+    .iter()
+    .any(|&kind| {
+        let (hr, len) = query(&dot_ext, kind);
+        // S_OK (0) or S_FALSE (1) with non-empty length indicates a handler exists.
+        hr >= 0 && len > 1
+    })
+}
+
+/// True when Windows has a registered `open` handler (classic command or
+/// `DelegateExecute` / packaged app) for `path`'s extension. Uses
+/// `AssocQueryStringW` with `ASSOCF_INIT_IGNOREUNKNOWN` so Windows' "Pick an
+/// app" fallback does not count as an existing association.
+unsafe fn has_associated_app(path: &std::path::Path) -> bool {
+    type AssocQueryFn =
+        unsafe extern "system" fn(u32, i32, PCWSTR, PCWSTR, *mut u16, *mut u32) -> i32;
+
+    let Ok(shlwapi) = LoadLibraryW(w!("shlwapi.dll")) else {
+        return false;
+    };
+    let found = if let Some(proc) = GetProcAddress(shlwapi, s!("AssocQueryStringW")) {
+        let assoc_query: AssocQueryFn = core::mem::transmute(proc);
+        has_associated_app_with(path, |dot_ext, kind| {
+            let ext_w: Vec<u16> = dot_ext.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut len: u32 = 0;
+            let hr = assoc_query(
+                ASSOCF_INIT_IGNOREUNKNOWN,
+                kind,
+                PCWSTR(ext_w.as_ptr()),
+                w!("open"),
+                core::ptr::null_mut(),
+                &mut len,
+            );
+            (hr, len)
+        })
+    } else {
+        false
+    };
+    let _ = FreeLibrary(shlwapi);
+    found
+}
+
 /// Open `astur.conf` in the user's default editor for `.conf`, falling back to
-/// `notepad.exe` when `.conf` has no file association.
+/// System32 `notepad.exe` when `.conf` has no file association.
 unsafe fn open_config_in_default_editor() {
     let cfg_path = config_path("ASTUR_CONFIG", "astur.conf");
-    if !cfg_path.exists() {
-        if let Some(parent) = cfg_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&cfg_path, config::default_config_text());
-    }
+    ensure_config_file(&cfg_path);
     log_info!("opening config in default editor: {}", cfg_path.display());
     let path_str = cfg_path.to_string_lossy();
     // Initialize STA COM and pass SEE_MASK_NOASYNC because this runs on the
@@ -26294,7 +26415,14 @@ unsafe fn open_config_in_default_editor() {
     // aborts when the thread exits before Explorer resolves the UserChoice app.
     let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     if uac_elevated() {
-        shell_execute_unelevated(&path_str, "", SW_SHOW.0);
+        if has_associated_app(&cfg_path) {
+            shell_execute_unelevated(&path_str, "", SW_SHOW.0);
+        } else {
+            log_info!("no default editor for .conf; falling back to notepad.exe (unelevated)");
+            let notepad = notepad_exe();
+            let args = format!("\"{path_str}\"");
+            shell_execute_unelevated(&notepad.to_string_lossy(), &args, SW_SHOW.0);
+        }
         if com.is_ok() {
             CoUninitialize();
         }
@@ -26316,7 +26444,7 @@ unsafe fn open_config_in_default_editor() {
     }
     if !ok {
         log_info!("no default editor for .conf; falling back to notepad.exe");
-        let _ = std::process::Command::new("notepad.exe")
+        let _ = std::process::Command::new(notepad_exe())
             .arg(&cfg_path)
             .spawn();
     }
@@ -26477,9 +26605,38 @@ const AUTO_LAUNCH_SUBKEY: windows::core::PCWSTR =
     w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const AUTO_LAUNCH_VALUE: windows::core::PCWSTR = w!("Astur");
 
+/// Windows limits `HKCU\...\Run` command strings to 260 characters.
+const AUTO_LAUNCH_MAX_CHARS: usize = 260;
+
 /// Command string stored in HKCU\...\Run for `exe`.
 fn auto_launch_command(exe: &std::path::Path) -> String {
     format!("\"{}\"", exe.display())
+}
+
+/// True when `cmd` fits within Windows' 260-character Run value limit.
+fn auto_launch_command_valid(cmd: &str) -> bool {
+    !cmd.is_empty() && cmd.encode_utf16().count() <= AUTO_LAUNCH_MAX_CHARS
+}
+
+/// True when `stored` points to `exe` (with or without surrounding quotes).
+/// Used on disable so Astur only removes Run entries it owns and leaves
+/// unrelated user-created `Astur` values untouched.
+fn auto_launch_matches_exe(stored: &str, exe: &std::path::Path) -> bool {
+    let trimmed = stored.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    unquoted.eq_ignore_ascii_case(&exe.to_string_lossy())
+}
+
+/// Path of the per-user Startup folder shortcut created by Inno Setup
+/// (`{userstartup}\Astur.lnk`).
+unsafe fn installer_startup_shortcut() -> Option<std::path::PathBuf> {
+    let raw = SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+    let dir = raw.to_string().ok();
+    CoTaskMemFree(Some(raw.0 as *const c_void));
+    dir.map(|d| std::path::PathBuf::from(d).join("Astur.lnk"))
 }
 
 /// Read the current `"Astur"` Run registry entry, if present.
@@ -26515,41 +26672,94 @@ unsafe fn read_auto_launch_value() -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// Write a string value to an already-open Run registry key.
+unsafe fn write_run_reg_sz(key: HKEY, value: &str) -> Result<(), windows::core::Error> {
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+    RegSetValueExW(key, AUTO_LAUNCH_VALUE, 0, REG_SZ, Some(bytes)).ok()
+}
+
 /// Synchronize HKCU\...\Run\"Astur" with `enabled`. Checks existing value first
 /// so unchanged configs perform zero registry writes.
 unsafe fn sync_auto_launch(enabled: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let current = read_auto_launch_value();
     if enabled {
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
         let desired = auto_launch_command(&exe);
-        if current.as_deref() == Some(desired.as_str()) {
+        if !auto_launch_command_valid(&desired) {
+            log_error!(
+                "auto_launch: executable path exceeds Windows Run 260-character limit ({} chars); leaving existing startup entries unchanged",
+                desired.encode_utf16().count()
+            );
             return;
         }
+        let shortcut = installer_startup_shortcut().filter(|p| p.exists());
+        let needs_write = current.as_deref() != Some(desired.as_str());
+        if !needs_write && shortcut.is_none() {
+            return;
+        }
+        // Write the Run value before removing `{userstartup}\Astur.lnk` so a
+        // registry failure never removes a working installer startup shortcut.
         let mut key = HKEY::default();
-        if let Err(e) = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            AUTO_LAUNCH_SUBKEY,
-            0,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
-            &mut key,
-        )
-        .ok()
-        {
-            log_error!("auto_launch: cannot open Run registry key: {e}");
-            return;
+        if needs_write {
+            if let Err(e) = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                AUTO_LAUNCH_SUBKEY,
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+            .ok()
+            {
+                log_error!("auto_launch: cannot open or create Run registry key: {e}");
+                return;
+            }
+            if let Err(e) = write_run_reg_sz(key, &desired) {
+                let _ = RegCloseKey(key);
+                log_error!("auto_launch: failed to write Run value: {e}");
+                return;
+            }
         }
-        let wide: Vec<u16> = desired.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-        let r = RegSetValueExW(key, AUTO_LAUNCH_VALUE, 0, REG_SZ, Some(bytes));
-        let _ = RegCloseKey(key);
-        if let Err(e) = r.ok() {
-            log_error!("auto_launch: failed to write Run value: {e}");
-        } else {
+        // Migrate the Inno Setup startup shortcut so Windows does not launch
+        // two copies at sign-in. If removal fails, roll back the new Run value.
+        if let Some(lnk) = shortcut {
+            if let Err(e) = std::fs::remove_file(&lnk) {
+                log_error!(
+                    "auto_launch: cannot migrate existing startup shortcut {}: {e}; rolling back Run registration",
+                    lnk.display()
+                );
+                if needs_write {
+                    match current.as_deref() {
+                        Some(prev) => {
+                            let _ = write_run_reg_sz(key, prev);
+                        }
+                        None => {
+                            let _ = RegDeleteValueW(key, AUTO_LAUNCH_VALUE);
+                        }
+                    }
+                    let _ = RegCloseKey(key);
+                }
+                return;
+            }
+            log_info!(
+                "auto_launch: migrated installer startup shortcut {}",
+                lnk.display()
+            );
+        }
+        if needs_write {
+            let _ = RegCloseKey(key);
             log_info!("auto_launch enabled: {desired}");
         }
-    } else if current.is_some() {
+    } else if current
+        .as_deref()
+        .is_some_and(|stored| auto_launch_matches_exe(stored, &exe))
+    {
         let mut key = HKEY::default();
         if let Err(e) = RegOpenKeyExW(
             HKEY_CURRENT_USER,
@@ -26575,10 +26785,38 @@ unsafe fn sync_auto_launch(enabled: bool) {
     }
 }
 
+static AUTO_LAUNCH_WANT: AtomicBool = AtomicBool::new(false);
+static AUTO_LAUNCH_SYNC: Coalesce = Coalesce::new();
+
+/// Reconcile `auto_launch` only when the setting is enabled or explicitly
+/// configured in `astur.conf`, leaving hand-added Run entries intact for
+/// existing configs that never set `auto_launch`.
+fn maybe_sync_auto_launch(cfg: &Config) {
+    if cfg.auto_launch || cfg.auto_launch_set {
+        sync_auto_launch_async(cfg.auto_launch);
+    }
+}
+
+/// Reconcile `auto_launch` on one serialized latest-wins worker so overlapping
+/// reloads cannot leave an older value applied after a newer config save.
 fn sync_auto_launch_async(enabled: bool) {
-    let _ = std::thread::Builder::new()
+    AUTO_LAUNCH_WANT.store(enabled, Ordering::Release);
+    if !AUTO_LAUNCH_SYNC.request() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
         .name("auto-launch".to_string())
-        .spawn(move || unsafe { sync_auto_launch(enabled) });
+        .spawn(|| {
+            AUTO_LAUNCH_SYNC.run(|| unsafe {
+                sync_auto_launch(AUTO_LAUNCH_WANT.load(Ordering::Acquire));
+            });
+        });
+    if spawned.is_err() {
+        AUTO_LAUNCH_SYNC.abandon();
+        if LOG_WORKER.get().is_some() {
+            log_error!("cannot start a thread to update auto_launch");
+        }
+    }
 }
 
 // =========================================================================
@@ -27948,7 +28186,9 @@ fn main() {
             None => {}
         }
         log_startup_environment(dpi_aware.is_ok());
-        sync_auto_launch(cfg.auto_launch);
+        if !cfg_unread {
+            maybe_sync_auto_launch(&cfg);
+        }
         if cfg.persist_state {
             load_launcher_mru();
         }
@@ -33915,12 +34155,101 @@ mod tests {
 
     #[test]
     fn auto_launch_command_quotes_exe_path() {
+        let exe = std::path::Path::new(r"C:\tools\astur\astur-windows-x64.exe");
         assert_eq!(
-            auto_launch_command(std::path::Path::new(
-                r"C:\tools\astur\astur-windows-x64.exe"
-            )),
+            auto_launch_command(exe),
             r#""C:\tools\astur\astur-windows-x64.exe""#
         );
+        assert!(auto_launch_matches_exe(
+            r#""C:\tools\astur\astur-windows-x64.exe""#,
+            exe
+        ));
+        assert!(auto_launch_matches_exe(
+            r"c:\tools\astur\astur-windows-x64.exe",
+            exe
+        ));
+        assert!(!auto_launch_matches_exe(r#""D:\Other\App.exe""#, exe));
+        assert!(auto_launch_command_valid(
+            &"a".repeat(AUTO_LAUNCH_MAX_CHARS)
+        ));
+        assert!(!auto_launch_command_valid(
+            &"a".repeat(AUTO_LAUNCH_MAX_CHARS + 1)
+        ));
+    }
+
+    #[test]
+    fn bar_stats_flags_disabled_when_legacy_bar_inactive() {
+        let mut c = Config::defaults();
+        c.bar_show_cpu = true;
+        c.bar_show_net = true;
+        c.bar_show_volume = true;
+        c.media_enabled = true;
+        c.bar_show_media = true;
+
+        c.status_bar = Some(config::StatusBar::Off);
+        assert_eq!(bar_stats_flags(&c), (false, false, false, false));
+
+        c.status_bar = Some(config::StatusBar::Rsb);
+        assert_eq!(bar_stats_flags(&c), (false, false, false, false));
+
+        c.status_bar = Some(config::StatusBar::Legacy);
+        c.bar_height = 0;
+        assert_eq!(bar_stats_flags(&c), (false, false, false, false));
+
+        c.bar_height = 32;
+        assert_eq!(bar_stats_flags(&c), (true, true, true, true));
+    }
+
+    #[test]
+    fn ensure_config_file_creates_once_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!("astur-ensure-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("astur.conf");
+        ensure_config_file(&path);
+        assert!(path.is_file());
+        std::fs::write(&path, "custom = 1\n").unwrap();
+        ensure_config_file(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom = 1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let np = notepad_exe();
+        assert!(np.is_absolute(), "expected System32 path, got {np:?}");
+        assert!(
+            np.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("notepad.exe")),
+            "expected notepad.exe, got {np:?}"
+        );
+        let no_assoc = -2_147_023_741i32;
+        assert!(has_associated_app_with(
+            std::path::Path::new("astur.conf"),
+            |ext, kind| {
+                assert_eq!(ext, ".conf");
+                if kind == ASSOCSTR_COMMAND {
+                    (1, 32)
+                } else {
+                    (no_assoc, 0)
+                }
+            }
+        ));
+        assert!(has_associated_app_with(
+            std::path::Path::new("astur.conf"),
+            |_, kind| {
+                if kind == ASSOCSTR_DELEGATEEXECUTE {
+                    (1, 39)
+                } else {
+                    (no_assoc, 0)
+                }
+            }
+        ));
+        assert!(!has_associated_app_with(
+            std::path::Path::new("astur.conf"),
+            |_, _| (no_assoc, 0)
+        ));
+        assert!(!has_associated_app_with(
+            std::path::Path::new("astur"),
+            |_, _| (1, 10)
+        ));
     }
 
     #[test]
