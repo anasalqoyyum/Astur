@@ -24,7 +24,12 @@ A free, portable tiling window manager for Windows 10 and 11, written in Rust.
   or none. Upgrading from 2.5 keeps the bar you had.
 - A launcher with file search, and a system menu for power and Settings.
 - A Settings app: changes apply at once. Or edit the commented config,
-  `%APPDATA%\Astur\astur.conf`.
+  `%APPDATA%\Astur\astur.conf`. When `astur-settings.exe` is absent (portable
+  build), opening Settings opens `astur.conf` in your default editor.
+- Game mode (`Alt+Shift+P` or automatic on fullscreen apps) pauses all hotkeys,
+  mouse hooks and tiling with a brief translucent on-screen toast.
+- Optional background mode (`tray_icon = false`), login auto-launch
+  (`auto_launch = true`), and GitHub release updates (`auto_update`).
 
 ## Install
 
@@ -54,9 +59,26 @@ Alt is Left Alt. Change it in Settings > Shortcuts.
 | Alt+Y | Next layout |
 | Alt+F | Float / tile the window |
 | Alt+W | Close the window |
+| Alt+Shift+P | Pause / resume hotkeys and tiling (game mode) |
 | Alt+1 ... Alt+0 | Workspace 1 to 10 (with Shift: take the window along) |
 
 Every other key and option is in Settings, and commented in `astur.conf`.
+
+### Background, updates and game mode (`astur.conf`)
+
+| Key | Default | Description |
+|---|---|---|
+| `tray_icon` | `true` | Show the tray icon (`false` hides it while Astur keeps running; alias: `show_tray_icon`). Hot-reloaded. |
+| `auto_launch` | `false` | Start Astur at Windows sign-in via `HKCU\...\Run` (aliases: `autostart`, `start_at_login`). Hot-reloaded. |
+| `auto_update` | `off` | Check GitHub releases on startup and every 24 h: `off` (`false`), `notify` (prompt to install), or `install` (`true`, silent install for both portable and installer builds). |
+| `auto_update_repo` | `Page011/Astur` | GitHub `owner/repo` checked when `auto_update` is enabled. Run `astur.exe --check-update` to check on demand. |
+| `pause_hotkey` | `MOD+SHIFT+P` | Toggle game mode (passes all input including Left Alt through to apps and suspends tiling; press again to resume; empty disables). |
+| `auto_pause_fullscreen` | `false` | Pause automatically when a borderless or exclusive fullscreen app is focused, and resume when you leave it. |
+
+Disable built-in desktop extras completely with `launcher_enabled = false` and
+`status_bar = none` (Astur skips launcher indexing and bar stats polling while
+disabled). Extra hotkeys and the IPC pipe also expose `toggle_pause`, `pause`,
+`resume` and `check_update`; `system_setup_items` accepts `pause`.
 
 Alt+Y steps through the layouts in `layout_cycle`: in Settings > Layout, tick
 the corner box of each layout to keep and drag them into order. Widgets and
