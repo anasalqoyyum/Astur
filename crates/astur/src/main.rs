@@ -188,19 +188,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
     IsWindow, IsWindowVisible, KillTimer, MessageBoxW, PeekMessageW, PostMessageW,
     RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowLongW, SetWindowPlacement, SystemParametersInfoW, EVENT_OBJECT_DESTROY,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
-    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    SetWindowLongW, SetWindowPlacement, SystemParametersInfoW, UpdateLayeredWindow,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
     GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_TOP,
     MB_ICONERROR, MB_OK, MSGFLT_ALLOW, OBJID_CURSOR, PM_REMOVE, PW_RENDERFULLCONTENT,
     SMTO_ABORTIFHUNG, SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
     SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_GETWORKAREA, SPI_SETDESKWALLPAPER,
     SPI_SETFOREGROUNDLOCKTIMEOUT, SPI_SETWORKAREA, SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WM_USER, WS_CAPTION,
-    WS_CHILD, WS_THICKFRAME,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WINDOWPLACEMENT, WINDOW_EX_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WM_USER,
+    WS_CAPTION, WS_CHILD, WS_THICKFRAME,
 };
 
 // =========================================================================
@@ -1863,17 +1863,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if up && (kb.vkCode as usize) < 256 {
                 PRESSED[kb.vkCode as usize].store(false, Ordering::Relaxed);
             }
+            if up
+                && PAUSE_SWALLOWED_VK
+                    .compare_exchange(kb.vkCode, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return LRESULT(1);
+            }
             // Pause / Game mode: pass every key (including Left Alt) straight
             // through to the active app, intercepting only the unpause chord.
             if PAUSED.load(Ordering::Acquire) {
                 let vk = kb.vkCode;
-                if up
-                    && PAUSE_SWALLOWED_VK
-                        .compare_exchange(vk, 0, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    return LRESULT(1);
-                }
                 let chord = PAUSE_CHORD.load(Ordering::Acquire);
                 if down && chord != 0 && (vk as usize) < 256 && !is_modifier_vk(vk) {
                     let mods = paused_live_mods(MAIN_VK.load(Ordering::Acquire));
@@ -5580,6 +5580,7 @@ const BLOCK_CLASSES: &[&str] = &[
     "astur_bar",
     "astur_slide",
     "astur_tabs",
+    "astur_toast",
 ];
 
 /// Is an already-tracked handle still worth re-homing on a display change?
@@ -5859,6 +5860,7 @@ unsafe fn apply_pause_state(mgr: &mut Manager) {
     if th != 0 && TRAY_ICON_ENABLED.load(Ordering::Acquire) {
         tray_sync_async(hwnd_from(th));
     }
+    show_pause_toast(want);
 }
 
 /// Update `auto_paused` from the current foreground window when
@@ -25789,6 +25791,355 @@ fn focus_sink_thread() {
 }
 
 // =========================================================================
+// Minimal OSD toast ("Astur Paused" / "Astur Resumed")
+// Click-through, non-activating, Win11 rounded translucent pill near the
+// bottom-center of the active monitor's work area, running on its own thread.
+// =========================================================================
+
+const WM_TOAST_SHOW: u32 = WM_USER + 21;
+const TOAST_TIMER_ID: usize = 91;
+const TOAST_HOLD_MS: u64 = 950;
+const TOAST_FADE_MS: u64 = 220;
+const TOAST_BASE_ALPHA: u8 = 255;
+const TOAST_TINT_DARK: u32 = 0x99_18_18_18; // AABBGGRR
+const TOAST_TINT_LIGHT: u32 = 0xCC_F4_F4_F4; // AABBGGRR
+const TOAST_W_LOGICAL: i32 = 184;
+const TOAST_H_LOGICAL: i32 = 48;
+const TOAST_BOTTOM_GAP: i32 = 20;
+
+static TOAST_HWND: AtomicIsize = AtomicIsize::new(0);
+static TOAST_PAUSED: AtomicBool = AtomicBool::new(false);
+static TOAST_STARTED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Opacity (0..=TOAST_BASE_ALPHA) at `elapsed_ms` after show: hold, then fade.
+fn toast_alpha(elapsed_ms: u64) -> u8 {
+    if elapsed_ms < TOAST_HOLD_MS {
+        return TOAST_BASE_ALPHA;
+    }
+    let fade = elapsed_ms - TOAST_HOLD_MS;
+    if fade >= TOAST_FADE_MS {
+        return 0;
+    }
+    let rem = TOAST_FADE_MS - fade;
+    ((TOAST_BASE_ALPHA as u64 * rem) / TOAST_FADE_MS) as u8
+}
+
+/// Bottom-center rect of size `(w, h)` inside `work` with DPI-scaled bottom gap.
+fn toast_rect_sized(work: RECT, dpi: u32, w: i32, h: i32) -> RECT {
+    let gap = dpi_px(TOAST_BOTTOM_GAP, dpi);
+    let x = work.left + ((work.right - work.left) - w) / 2;
+    let y = (work.bottom - h - gap).max(work.top);
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+/// Bottom-center rect inside `work` scaled to `dpi`.
+#[cfg(test)]
+fn toast_rect(work: RECT, dpi: u32) -> RECT {
+    toast_rect_sized(
+        work,
+        dpi,
+        dpi_px(TOAST_W_LOGICAL, dpi),
+        dpi_px(TOAST_H_LOGICAL, dpi),
+    )
+}
+
+/// Convert a grayscale GDI pixel (white text rendered on black) into a
+/// premultiplied 32-bit DIB pixel (`0xAARRGGBB`) tinted with `fg_colorref`
+/// (`0x00BBGGRR`). Background pixels (coverage 0) stay fully transparent so
+/// DWM acrylic shows through cleanly.
+#[inline]
+fn toast_grayscale_to_premul_argb(px: u32, fg_colorref: u32) -> u32 {
+    let cov = px & 0xFF;
+    if cov == 0 {
+        return 0;
+    }
+    let r = ((fg_colorref & 0xFF) * cov + 127) / 255;
+    let g = (((fg_colorref >> 8) & 0xFF) * cov + 127) / 255;
+    let b = (((fg_colorref >> 16) & 0xFF) * cov + 127) / 255;
+    (cov << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Non-blocking trigger from the manager thread when pause state flips.
+fn show_pause_toast(paused: bool) {
+    TOAST_PAUSED.store(paused, Ordering::Release);
+    let h = TOAST_HWND.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(hwnd_from(h), WM_TOAST_SHOW, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Apply Win11 frosted acrylic backdrop with tint scaled by `alpha` (`0..=255`).
+unsafe fn toast_apply_backdrop(h: HWND, alpha: u8) {
+    type SetWca = unsafe extern "system" fn(HWND, *mut CompAttrData) -> i32;
+    let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+        return;
+    };
+    let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else {
+        return;
+    };
+    let f: SetWca = core::mem::transmute(f);
+    let base = if THEME_LIGHT.load(Ordering::Relaxed) {
+        TOAST_TINT_LIGHT
+    } else {
+        TOAST_TINT_DARK
+    };
+    let base_a = (base >> 24) & 0xFF;
+    let scaled_a = ((base_a * alpha as u32) / 255).max(1);
+    let mut ap = AccentPolicy {
+        state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+        flags: 2,
+        gradient: (scaled_a << 24) | (base & 0x00FF_FFFF),
+        anim: 0,
+    };
+    let mut d = CompAttrData {
+        attr: 19, // WCA_ACCENT_POLICY
+        pdata: &mut ap as *mut _ as *mut c_void,
+        cb: core::mem::size_of::<AccentPolicy>() as u32,
+    };
+    let _ = f(h, &mut d);
+}
+
+/// Render the toast text into a transparent 32-bit premultiplied ARGB DIB and
+/// commit it via `UpdateLayeredWindow` so Win11 acrylic blurs cleanly behind
+/// crisp antialiased text.
+unsafe fn toast_render(h: HWND, work: RECT, dpi: u32) {
+    let label = if TOAST_PAUSED.load(Ordering::Acquire) {
+        "Astur Paused"
+    } else {
+        "Astur Resumed"
+    };
+    let mut text: Vec<u16> = label.encode_utf16().collect();
+    let face: Vec<u16> = UI_CFG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.popup_font_name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Segoe UI")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mem_dc = CreateCompatibleDC(HDC::default());
+    if mem_dc.is_invalid() {
+        return;
+    }
+    let font = CreateFontW(
+        -dpi_px(15, dpi),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4, // ANTIALIASED_QUALITY (grayscale coverage for per-pixel alpha)
+        0,
+        PCWSTR(face.as_ptr()),
+    );
+    let old_font = SelectObject(mem_dc, HGDIOBJ(font.0));
+
+    let mut measure = RECT::default();
+    DrawTextW(
+        mem_dc,
+        &mut text,
+        &mut measure,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let w = dpi_px(TOAST_W_LOGICAL, dpi).max((measure.right - measure.left) + dpi_px(44, dpi));
+    let height = dpi_px(TOAST_H_LOGICAL, dpi);
+    let r = toast_rect_sized(work, dpi, w, height);
+
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = core::ptr::null_mut();
+    if let Ok(dib) = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)
+    {
+        if !bits.is_null() {
+            let count = (w * height) as usize;
+            core::ptr::write_bytes(bits as *mut u8, 0, count * 4);
+            let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: height,
+            };
+            DrawTextW(
+                mem_dc,
+                &mut text,
+                &mut rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let _ = GdiFlush();
+
+            let fg = if THEME_LIGHT.load(Ordering::Relaxed) {
+                PAL_LIGHT.fg
+            } else {
+                0x00FF_FFFF
+            };
+            let pixels = core::slice::from_raw_parts_mut(bits as *mut u32, count);
+            for px in pixels.iter_mut() {
+                *px = toast_grayscale_to_premul_argb(*px, fg);
+            }
+
+            let dst = POINT {
+                x: r.left,
+                y: r.top,
+            };
+            let sz = SIZE { cx: w, cy: height };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: 0, // AC_SRC_OVER
+                BlendFlags: 0,
+                SourceConstantAlpha: TOAST_BASE_ALPHA,
+                AlphaFormat: 1, // AC_SRC_ALPHA
+            };
+            let _ = UpdateLayeredWindow(
+                h,
+                HDC::default(),
+                Some(&dst),
+                Some(&sz),
+                mem_dc,
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            SelectObject(mem_dc, old_bmp);
+        }
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+    }
+
+    SelectObject(mem_dc, old_font);
+    let _ = DeleteObject(HGDIOBJ(font.0));
+    let _ = DeleteDC(mem_dc);
+}
+
+unsafe extern "system" fn toast_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_TOAST_SHOW => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let work = work_area_at(pt);
+            let dpi = dpi_at(pt).max(96);
+            toast_apply_backdrop(h, TOAST_BASE_ALPHA);
+            toast_render(h, work, dpi);
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            TOAST_STARTED_MS.store(now_ms(), Ordering::Release);
+            let _ = SetTimer(h, TOAST_TIMER_ID, 16, None);
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == TOAST_TIMER_ID => {
+            let elapsed = now_ms().saturating_sub(TOAST_STARTED_MS.load(Ordering::Acquire));
+            if elapsed < TOAST_HOLD_MS {
+                return LRESULT(0);
+            }
+            let alpha = toast_alpha(elapsed);
+            if alpha == 0 {
+                let _ = KillTimer(h, TOAST_TIMER_ID);
+                let _ = ShowWindow(h, SW_HIDE);
+            } else {
+                toast_apply_backdrop(h, alpha);
+                let blend = BLENDFUNCTION {
+                    BlendOp: 0,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: alpha,
+                    AlphaFormat: 1,
+                };
+                let _ = UpdateLayeredWindow(
+                    h,
+                    HDC::default(),
+                    None,
+                    None,
+                    HDC::default(),
+                    None,
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_CLOSE => LRESULT(0),
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+
+fn toast_thread() {
+    unsafe {
+        let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(toast_wndproc),
+            hInstance: hinst,
+            lpszClassName: w!("astur_toast"),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("astur_toast"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            TOAST_W_LOGICAL,
+            TOAST_H_LOGICAL,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+        TOAST_HWND.store(hwnd.0 as isize, Ordering::Release);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+// =========================================================================
 // System tray icon (Astur Full): the control surface when there's no console.
 // Left/double-click -> Settings (or astur.conf in default editor); right-click
 // -> Pause / Check for updates / Settings / Quit. Controlled by `tray_icon`
@@ -27825,6 +28176,8 @@ fn main() {
         spawn_named("sysmenu", sysmenu_thread);
         // Hidden window that holds the keyboard when focus is on nothing (#25).
         spawn_named("focus-sink", focus_sink_thread);
+        // Minimal OSD toast for game mode pause/resume.
+        spawn_named("toast", toast_thread);
         // Hot-reload config files on save.
         spawn_named("config-watcher", move || config_watcher(cfg_unread));
         // Put the input hooks back if Windows silently drops them.
@@ -33567,6 +33920,44 @@ mod tests {
                 r"C:\tools\astur\astur-windows-x64.exe"
             )),
             r#""C:\tools\astur\astur-windows-x64.exe""#
+        );
+    }
+
+    #[test]
+    fn toast_geometry_and_fade_curve() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1392,
+        };
+        let r = toast_rect(work, 96);
+        assert_eq!(r.right - r.left, TOAST_W_LOGICAL);
+        assert_eq!(r.bottom - r.top, TOAST_H_LOGICAL);
+        assert_eq!(r.bottom, 1392 - TOAST_BOTTOM_GAP);
+        assert_eq!(r.left, (2560 - TOAST_W_LOGICAL) / 2);
+
+        // Scales cleanly at 150% DPI.
+        let r150 = toast_rect(work, 144);
+        assert_eq!(r150.right - r150.left, dpi_px(TOAST_W_LOGICAL, 144));
+
+        // Holds full opacity, fades smoothly, reaches 0 at end.
+        assert_eq!(toast_alpha(0), TOAST_BASE_ALPHA);
+        assert_eq!(toast_alpha(TOAST_HOLD_MS - 1), TOAST_BASE_ALPHA);
+        assert!(toast_alpha(TOAST_HOLD_MS + TOAST_FADE_MS / 2) > 0);
+        assert!(toast_alpha(TOAST_HOLD_MS + TOAST_FADE_MS / 2) < TOAST_BASE_ALPHA);
+        assert_eq!(toast_alpha(TOAST_HOLD_MS + TOAST_FADE_MS), 0);
+
+        // Grayscale text coverage maps cleanly to premultiplied ARGB.
+        assert_eq!(toast_grayscale_to_premul_argb(0, 0x00FF_FFFF), 0);
+        assert_eq!(
+            toast_grayscale_to_premul_argb(0x00FF_FFFF, 0x00FF_FFFF),
+            0xFFFF_FFFF
+        );
+        // COLORREF 0x00BBGGRR -> premultiplied 0xAARRGGBB.
+        assert_eq!(
+            toast_grayscale_to_premul_argb(0x00FF_FFFF, 0x001A_1614),
+            0xFF14_161A
         );
     }
 }
