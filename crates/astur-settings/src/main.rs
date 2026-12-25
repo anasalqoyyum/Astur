@@ -2967,6 +2967,83 @@ impl App {
             &mut c.persist_state,
             d.persist_state,
         );
+        let pause_issues = compile_keys(c).issues;
+        let pause_notes = notes(&pause_issues, |x| x.action == Action::TogglePause);
+        section(ui, f, "Game mode");
+        if row_noted(
+            ui,
+            f,
+            (
+                "Pause shortcut",
+                "Disables all hotkeys, mouse hooks and tiling so games receive raw input (including Left Alt). Press again to resume. Empty disables it.",
+                "pause_hotkey",
+            ),
+            c.pause_hotkey != d.pause_hotkey,
+            false,
+            &pause_notes,
+            |ui| {
+                ui.add_sized(
+                    [ui.available_width(), 24.0],
+                    egui::TextEdit::singleline(&mut c.pause_hotkey),
+                );
+            },
+        ) {
+            c.pause_hotkey = d.pause_hotkey.clone();
+        }
+        toggle(
+            ui,
+            f,
+            ("Auto-pause in fullscreen", "Automatically pause hotkeys and tiling while a borderless or exclusive fullscreen app is focused.", "auto_pause_fullscreen"),
+            &mut c.auto_pause_fullscreen,
+            d.auto_pause_fullscreen,
+        );
+        section(ui, f, "Background and updates");
+        toggle(
+            ui,
+            f,
+            (
+                "Show tray icon",
+                "Off hides the notification area icon so Astur runs quietly in the background.",
+                "tray_icon",
+            ),
+            &mut c.tray_icon,
+            d.tray_icon,
+        );
+        toggle(
+            ui,
+            f,
+            (
+                "Launch at login",
+                "Start Astur automatically when you sign in to Windows.",
+                "auto_launch",
+            ),
+            &mut c.auto_launch,
+            d.auto_launch,
+        );
+        seg_row(
+            ui,
+            f,
+            ("Auto-update", "Check GitHub releases for newer versions. Notify asks first; Install downloads and installs updates automatically.", "auto_update"),
+            &mut c.auto_update,
+            &d.auto_update,
+            &[("off", "Off"), ("notify", "Notify"), ("install", "Install")],
+        );
+        when(ui, f, c.auto_update != "off", |ui, f| {
+            text(
+                ui,
+                f,
+                (
+                    "Update repository",
+                    "GitHub owner/repo checked when auto-update is on.",
+                    "auto_update_repo",
+                ),
+                &mut c.auto_update_repo,
+                &d.auto_update_repo,
+            );
+            if !f.on() && !astur_config::valid_github_repo(c.auto_update_repo.trim()) {
+                warn_note(ui, "Use owner/repo format, for example Page011/Astur.");
+            }
+        });
         more(ui, f, "extras", |ui, f| {
             text(
                 ui,
@@ -5760,6 +5837,14 @@ const ACTIONS: &[(&str, &str, Arg)] = &[
     ("shrink_master", "Make the main window smaller", Arg::None),
     ("grow_master", "Make the main window bigger", Arg::None),
     ("toggle_tiling", "Turn tiling on or off", Arg::None),
+    (
+        "toggle_pause",
+        "Pause or resume Astur (game mode)",
+        Arg::None,
+    ),
+    ("pause", "Pause Astur (game mode)", Arg::None),
+    ("resume", "Resume Astur", Arg::None),
+    ("check_update", "Check GitHub for updates", Arg::None),
     ("toggle_float", "Float or tile the window", Arg::None),
     ("close", "Close the window", Arg::None),
     ("terminal", "Open the terminal", Arg::None),
@@ -5980,7 +6065,7 @@ const ICON_NAMES: &str = "app browser calculator clipboard command file folder g
 /// The power menu's built-ins (astur main.rs builtin_sys_item), as (name,
 /// label): the Power section's six, then the Astur section's. Either list
 /// takes any of them.
-const SYSTEM_ITEMS: [(&str, &str); 12] = [
+const SYSTEM_ITEMS: [(&str, &str); 13] = [
     ("lock", "Lock"),
     ("sleep", "Sleep"),
     ("hibernate", "Hibernate"),
@@ -5989,6 +6074,7 @@ const SYSTEM_ITEMS: [(&str, &str); 12] = [
     ("shutdown", "Shut down"),
     ("settings", "Settings"),
     ("open_config", "Open config folder"),
+    ("pause", "Pause (Game mode)"),
     ("reload", "Reload configuration"),
     ("restart_astur", "Restart Astur"),
     ("screenshot", "Screenshot"),
@@ -6658,6 +6744,12 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("async_window_pos", b(c.async_window_pos)),
         ("persist_state", b(c.persist_state)),
         ("config_folder", c.config_folder.clone()),
+        ("tray_icon", b(c.tray_icon)),
+        ("auto_launch", b(c.auto_launch)),
+        ("auto_update", c.auto_update.clone()),
+        ("auto_update_repo", c.auto_update_repo.clone()),
+        ("pause_hotkey", c.pause_hotkey.clone()),
+        ("auto_pause_fullscreen", b(c.auto_pause_fullscreen)),
         ("log_level", c.log_level.clone()),
         ("main_key", c.main_key.name().to_string()),
         ("extra_hotkeys", format_hotkeys(&c.extra_hotkeys)),

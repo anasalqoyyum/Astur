@@ -158,6 +158,21 @@ pub struct Config {
     /// `home` (%USERPROFILE%\.astur). The WM moves the folder there at
     /// startup (`folder_move`); nothing applies it live.
     pub config_folder: String,
+    /// Show the Astur icon in the Windows notification area (system tray).
+    /// false runs Astur as a quiet background service with no tray icon.
+    pub tray_icon: bool,
+    /// Register/remove Astur in HKCU\...\CurrentVersion\Run so it launches on sign-in.
+    pub auto_launch: bool,
+    /// Check GitHub releases for newer versions: off | notify | install.
+    pub auto_update: String,
+    /// GitHub `owner/repo` checked when `auto_update` is enabled.
+    pub auto_update_repo: String,
+    /// Chord that toggles Pause / Game mode (disables all hotkeys and tiling).
+    /// Empty disables the shortcut.
+    pub pause_hotkey: String,
+    /// Automatically pause hotkeys and tiling while a borderless/exclusive
+    /// fullscreen window is focused.
+    pub auto_pause_fullscreen: bool,
     /// Diagnostics verbosity: off | error | info | debug. Astur ships without a
     /// console, so this file log is the only way a user can report what broke.
     pub log_level: String,
@@ -1315,6 +1330,12 @@ impl Config {
             async_window_pos: true,
             persist_state: true,
             config_folder: "appdata".to_string(),
+            tray_icon: true,
+            auto_launch: false,
+            auto_update: "off".to_string(),
+            auto_update_repo: "Page011/Astur".to_string(),
+            pause_hotkey: "MOD+SHIFT+P".to_string(),
+            auto_pause_fullscreen: false,
             log_level: "error".to_string(),
             unknown_keys: Vec::new(),
             extra_hotkeys: vec![HotkeyDef {
@@ -1957,6 +1978,28 @@ persist_state = true
 # builds before 2.5.0 read only %USERPROFILE%\\.astur: set home and restart
 # Astur before switching to one.
 config_folder = appdata
+# Show the Astur icon in the system tray. Set false to run Astur quietly in
+# the background with no tray icon (hot-reloaded).  bool
+tray_icon = true
+# Launch Astur automatically when you sign in to Windows (manages the current
+# exe path in HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).  bool
+auto_launch = false
+# Check GitHub releases for updates.
+#   off     = never check (default; also accepts false)
+#   notify  = check on startup and every 24 h, prompt when a newer release exists
+#   install = check and automatically install updates (also accepts true)
+# values: off | notify | install
+auto_update = off
+# GitHub repository (`owner/repo`) checked when auto_update is enabled.  text
+auto_update_repo = Page011/Astur
+# Pause / Game mode shortcut: disables all hotkeys, mouse hooks, focus-follows-
+# mouse and tiling so games receive raw input (including Left Alt). Press the
+# same chord again to resume. Empty disables the shortcut.  chord
+pause_hotkey = MOD+SHIFT+P
+# Automatically pause hotkeys and tiling while a borderless or exclusive
+# fullscreen window (such as a game) is focused, and resume when you leave it.
+# bool
+auto_pause_fullscreen = false
 # Diagnostics log: astur.log in Astur's folder (see Location at the top;
 # rotates at 1 MB).
 #   off   = write nothing
@@ -3421,6 +3464,21 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.config_folder = m
                 }
             }
+            "tray_icon" | "show_tray_icon" => c.tray_icon = parse_bool(v),
+            "auto_launch" | "autostart" | "start_at_login" => c.auto_launch = parse_bool(v),
+            "auto_update" => {
+                if let Some(mode) = parse_auto_update(v) {
+                    c.auto_update = mode.to_string();
+                }
+            }
+            "auto_update_repo" => {
+                let repo = v.trim();
+                if valid_github_repo(repo) {
+                    c.auto_update_repo = repo.to_string();
+                }
+            }
+            "pause_hotkey" => c.pause_hotkey = v.trim().to_string(),
+            "auto_pause_fullscreen" => c.auto_pause_fullscreen = parse_bool(v),
             "ipc_allow_launch" => c.ipc_allow_launch = parse_bool(v),
             "foreground_lock_disable" => c.foreground_lock_disable = parse_bool(v),
             "async_window_pos" => c.async_window_pos = parse_bool(v),
@@ -3939,6 +3997,12 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         async_window_pos,
         persist_state,
         config_folder,
+        tray_icon,
+        auto_launch,
+        auto_update,
+        auto_update_repo,
+        pause_hotkey,
+        auto_pause_fullscreen,
         log_level,
         unknown_keys,
         extra_hotkeys,
@@ -4084,7 +4148,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(bar: bar_workspace_apps, bar_monitors, bar_separator_style, bar_hover);
     diff!(bar: bar_title_format, bar_title_bold);
     // LA_REFRESH: the enumerated app list, and the size its icons resolve at.
-    diff!(launcher: launcher_source_apps, launcher_entries, launcher_icon_size);
+    diff!(launcher: launcher_enabled, launcher_source_apps, launcher_entries, launcher_icon_size);
     // Read where used: hooks and hotkeys (apply_hook_config), popups and the
     // launcher (UI_CFG / apply_theme), manager commands (mgr.cfg), workers.
     diff!(live: start_tiled, workspace_keys, terminal, browser, cursor_follows_focus);
@@ -4108,6 +4172,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);
+    diff!(live: tray_icon, auto_launch, auto_update, auto_update_repo);
+    diff!(live: pause_hotkey, auto_pause_fullscreen);
     diff!(live: ignore_classes, float_classes, key_focus_next, key_focus_prev);
     diff!(live: key_shrink_master, key_grow_master, key_promote_master);
     diff!(live: key_toggle_tiling, key_toggle_float, key_close_window);
@@ -4320,6 +4386,7 @@ pub enum Action {
     GrowTile,
     PromoteMaster,
     ToggleTiling,
+    TogglePause,
     ToggleTabbed,
     ToggleFloat,
     CloseWindow,
@@ -4352,7 +4419,7 @@ pub enum Action {
 impl Action {
     /// Every action in declaration order (`ALL[a as usize] == a`), which is
     /// how a table entry stores it.
-    pub const ALL: [Action; 39] = {
+    pub const ALL: [Action; 40] = {
         use Action::*;
         [
             Launcher,
@@ -4367,6 +4434,7 @@ impl Action {
             GrowTile,
             PromoteMaster,
             ToggleTiling,
+            TogglePause,
             ToggleTabbed,
             ToggleFloat,
             CloseWindow,
@@ -4413,6 +4481,7 @@ impl Action {
             GrowTile => "Make the window taller",
             PromoteMaster => "Make the window the main one",
             ToggleTiling => "Turn tiling on or off",
+            TogglePause => "Pause or resume Astur (game mode)",
             ToggleTabbed => "Stack or tab the column",
             ToggleFloat => "Float or tile the window",
             CloseWindow => "Close the window",
@@ -4828,6 +4897,18 @@ pub fn compile_keys(c: &Config) -> Keymap {
     if c.launcher_enabled {
         k.put_loose(c, m, 0x20, (Launcher, 0), false);
     }
+    if !c.pause_hotkey.trim().is_empty() {
+        let act = (TogglePause, 0);
+        match parse_chord(&c.pause_hotkey, c.main_key) {
+            Some((mods, vk)) => k.put(c, mods, vk, act, false),
+            None => k.issue(
+                Level::Error,
+                act,
+                c.pause_hotkey.clone(),
+                "Astur can't read this shortcut, so it does nothing".into(),
+            ),
+        }
+    }
     for (i, h) in c.extra_hotkeys.iter().enumerate() {
         if h.action == "scratchpad" && !c.scratchpad_enabled {
             continue;
@@ -4882,6 +4963,73 @@ pub fn compile_keys(c: &Config) -> Keymap {
     // already had on Y keeps it, and the clash is reported here.
     k.put_builtin(c, c.key_cycle_layout, NextLayout, Some(PreviousLayout));
     k
+}
+
+/// Parse `auto_update`: accepts `off`/`notify`/`install` and boolean aliases.
+pub fn parse_auto_update(s: &str) -> Option<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" | "false" | "no" | "0" => Some("off"),
+        "notify" | "check" => Some("notify"),
+        "install" | "auto" | "true" | "yes" | "1" | "on" => Some("install"),
+        _ => None,
+    }
+}
+
+/// Strict `owner/repo` check for GitHub release URLs (no path segments,
+/// traversal, query strings, or whitespace).
+pub fn valid_github_repo(s: &str) -> bool {
+    let Some((owner, repo)) = s.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') {
+        return false;
+    }
+    let ok_part = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && !p.contains("..")
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    ok_part(owner) && ok_part(repo)
+}
+
+/// Parse a semantic version (`"v3.0.2"`, `"3.1.0-beta.1"`) as `(major, minor, patch, is_prerelease)`.
+pub fn parse_semver(s: &str) -> Option<(u64, u64, u64, bool)> {
+    let s = s.trim();
+    let s = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s);
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, !p.is_empty()),
+        None => (s, false),
+    };
+    let core = core.split_once('+').map_or(core, |(c, _)| c);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().map_or(Ok(0), |p| p.parse::<u64>()).ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, pre))
+}
+
+/// True when `latest` is strictly newer than `current` (e.g. `3.0.3` > `3.0.2`,
+/// `3.0.2` > `3.0.2-rc.1`). Malformed versions return false.
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let (Some((cmaj, cmin, cpat, cpre)), Some((lmaj, lmin, lpat, lpre))) =
+        (parse_semver(current), parse_semver(latest))
+    else {
+        return false;
+    };
+    match (lmaj, lmin, lpat).cmp(&(cmaj, cmin, cpat)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => cpre && !lpre,
+    }
 }
 
 #[cfg(test)]
@@ -5837,6 +5985,8 @@ outer_gap = 4
             "home",
             "stack",
             "legacy",
+            "owner/repo",
+            "CTRL+ALT+P",
         ];
         let base = parse_pair(DEFAULT_CONFIG, DEFAULT_NAVBAR);
         assert!(reload_groups(&base, &base).is_empty());
@@ -6689,5 +6839,64 @@ floating = true"
             parse_text("custom_interval = 99999").bar_custom_interval,
             3600
         );
+    }
+
+    #[test]
+    fn tray_autolaunch_update_and_pause_config_parse() {
+        let d = Config::defaults();
+        assert!(d.tray_icon);
+        assert!(!d.auto_launch);
+        assert_eq!(d.auto_update, "off");
+        assert_eq!(d.auto_update_repo, "Page011/Astur");
+        assert_eq!(d.pause_hotkey, "MOD+SHIFT+P");
+        assert!(!d.auto_pause_fullscreen);
+
+        let c = parse_text(
+            "tray_icon = false
+auto_launch = true
+auto_update = notify
+auto_update_repo = anasalqoyyum/Astur
+pause_hotkey = CTRL+ALT+P
+auto_pause_fullscreen = true
+",
+        );
+        assert!(c.unknown_keys.is_empty());
+        assert!(!c.tray_icon);
+        assert!(c.auto_launch);
+        assert_eq!(c.auto_update, "notify");
+        assert_eq!(c.auto_update_repo, "anasalqoyyum/Astur");
+        assert_eq!(c.pause_hotkey, "CTRL+ALT+P");
+        assert!(c.auto_pause_fullscreen);
+
+        // Boolean aliases for auto_update and repo validation.
+        assert_eq!(parse_text("auto_update = true").auto_update, "install");
+        assert_eq!(parse_text("auto_update = false").auto_update, "off");
+        assert_eq!(
+            parse_text("auto_update_repo = ../bad/path").auto_update_repo,
+            "Page011/Astur"
+        );
+        assert!(valid_github_repo("Page011/Astur"));
+        assert!(!valid_github_repo("Page011/Astur/extra"));
+        assert!(!valid_github_repo("Page011/.."));
+        assert!(!valid_github_repo("no-slash"));
+
+        // Semver comparison.
+        assert!(is_newer_version("3.0.2", "v3.0.3"));
+        assert!(is_newer_version("3.0.2", "3.1.0"));
+        assert!(is_newer_version("3.0.2-rc.1", "v3.0.2"));
+        assert!(!is_newer_version("3.0.2", "v3.0.2"));
+        assert!(!is_newer_version("3.0.2", "v3.0.1"));
+        assert!(!is_newer_version("3.0.2", "not-a-version"));
+
+        // Pause hotkey compiles cleanly and can be disabled with empty value.
+        let k = compile_keys(&c);
+        assert!(k.binds.iter().any(|b| b.action == Action::TogglePause
+            && b.mods == (MOD_CTRL | MOD_ALT)
+            && b.vk == 0x50));
+        let off = parse_text("pause_hotkey =");
+        assert!(!compile_keys(&off)
+            .binds
+            .iter()
+            .any(|b| b.action == Action::TogglePause));
     }
 }

@@ -97,7 +97,9 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
-    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Search::{
     IAccessor, ICommand, ICommandText, IDBCreateCommand, IDBCreateSession, IDBInitialize,
@@ -123,10 +125,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
     SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, ShellExecuteExW, ShellExecuteW,
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW,
-    SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_LARGE, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS,
+    SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+    SHIL_LARGE, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
@@ -1363,15 +1365,55 @@ const VK_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 /// is enough.
 static MASK_ON_UP: AtomicBool = AtomicBool::new(false);
 
+// Pause / Game mode: while true, keyboard and mouse hooks pass every event
+// straight through to the foreground app (including Left Alt) except the
+// configured pause chord (`PAUSE_CHORD`: (mods << 8) | vk, 0 = none).
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static PAUSE_CHORD: AtomicU32 = AtomicU32::new(0);
+static PAUSE_SWALLOWED_VK: AtomicU32 = AtomicU32::new(0);
+static AUTO_PAUSE_FS: AtomicBool = AtomicBool::new(false);
+
+/// Modifier mask read directly from OS key state while paused (no key is
+/// swallowed in pause mode, so GetAsyncKeyState reflects every held key).
+#[inline]
+unsafe fn paused_live_mods(main_vk: u32) -> u8 {
+    let mut m = 0;
+    if main_vk == VK_LMENU.0 as u32 {
+        if vk_down(VK_LMENU) {
+            m |= config::MOD_ALT;
+        }
+    } else if vk_down(VK_MENU) {
+        m |= config::MOD_ALT;
+    }
+    if vk_down(VK_LWIN) || vk_down(VK_RWIN) {
+        m |= config::MOD_WIN;
+    }
+    if main_vk == VK_CAPITAL.0 as u32 && vk_down(VK_CAPITAL) {
+        m |= config::MOD_HYPER;
+    }
+    if vk_down(VK_CONTROL) {
+        m |= config::MOD_CTRL;
+    }
+    if vk_down(VK_SHIFT) {
+        m |= config::MOD_SHIFT;
+    }
+    m
+}
+
 /// Fill the hook's table from compiled binds and switch the main key. Each
 /// slot goes straight from its old value to its new one (no zeroing pass),
 /// so a press that lands mid-rewrite runs its key's old or new action, never
 /// nothing. The flags follow with Release; the hook reads them with Acquire.
 fn publish_binds(main: config::MainKey, binds: &[config::Bind]) {
     let mut table = vec![0u32; BINDS.len()];
+    let mut pause_chord = 0u32;
     for b in binds {
         table[b.slot()] = b.entry();
+        if b.action == config::Action::TogglePause && pause_chord == 0 {
+            pause_chord = ((b.mods as u32) << 8) | b.vk;
+        }
     }
+    PAUSE_CHORD.store(pause_chord, Ordering::Release);
     let reserved = main.reserved_vk();
     // The bit only a held reserved key sets (Left Alt's ALT, Caps Lock's HYPER).
     let held_bit = if reserved == 0 { 0 } else { main.bits() };
@@ -1521,6 +1563,7 @@ fn bind_cmd(action: config::Action, arg: u16) -> Option<Cmd> {
         A::GrowTile => Cmd::ResizeTile(0.1),
         A::PromoteMaster => Cmd::PromoteMaster,
         A::ToggleTiling => Cmd::ToggleTiling,
+        A::TogglePause => Cmd::TogglePause,
         A::ToggleTabbed => Cmd::ToggleTabbed,
         A::ToggleFloat => Cmd::ToggleFloat,
         A::CloseWindow => Cmd::CloseFocused,
@@ -1819,6 +1862,33 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             // Clear the auto-repeat guard on release.
             if up && (kb.vkCode as usize) < 256 {
                 PRESSED[kb.vkCode as usize].store(false, Ordering::Relaxed);
+            }
+            // Pause / Game mode: pass every key (including Left Alt) straight
+            // through to the active app, intercepting only the unpause chord.
+            if PAUSED.load(Ordering::Acquire) {
+                let vk = kb.vkCode;
+                if up
+                    && PAUSE_SWALLOWED_VK
+                        .compare_exchange(vk, 0, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    return LRESULT(1);
+                }
+                let chord = PAUSE_CHORD.load(Ordering::Acquire);
+                if down && chord != 0 && (vk as usize) < 256 && !is_modifier_vk(vk) {
+                    let mods = paused_live_mods(MAIN_VK.load(Ordering::Acquire));
+                    if (((mods as u32) << 8) | vk) == chord {
+                        if !PRESSED[vk as usize].swap(true, Ordering::Relaxed) {
+                            if mods & (config::MOD_ALT | config::MOD_WIN) != 0 {
+                                inject_mask();
+                            }
+                            PAUSE_SWALLOWED_VK.store(vk, Ordering::Release);
+                            push_cmd(Cmd::TogglePause);
+                        }
+                        return LRESULT(1);
+                    }
+                }
+                return CallNextHookEx(None, code, wparam, lparam);
             }
             // System-menu capture mode: route nav keys to the power menu while open.
             if SYSMENU_OPEN.load(Ordering::Relaxed) {
@@ -2233,6 +2303,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     // Proof of life for the watchdog. One relaxed store; hook-legal.
     hook_alive_stamp();
     if code != HC_ACTION as i32 {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    // Pause / Game mode: zero mouse interception while gaming.
+    if PAUSED.load(Ordering::Acquire) {
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
@@ -2667,6 +2741,9 @@ enum Cmd {
     YasbFocus(yasb::Focus),
     MoveToWs(usize),
     ToggleTiling,
+    TogglePause,
+    SetPaused(bool),
+    CheckAutoPause,
     ToggleFloat,
     CloseFocused,
     /// This window was minimized or restored: re-tile its own monitor, if it
@@ -2768,6 +2845,9 @@ impl Cmd {
             Cmd::YasbFocus(_) => "YasbFocus",
             Cmd::MoveToWs(_) => "MoveToWs",
             Cmd::ToggleTiling => "ToggleTiling",
+            Cmd::TogglePause => "TogglePause",
+            Cmd::SetPaused(_) => "SetPaused",
+            Cmd::CheckAutoPause => "CheckAutoPause",
             Cmd::ToggleFloat => "ToggleFloat",
             Cmd::CloseFocused => "CloseFocused",
             Cmd::RetileFor(_) => "RetileFor",
@@ -2889,6 +2969,14 @@ fn apply_hook_config(cfg: &Config) {
         log_error!("config line not understood (ignored): {key}");
     }
     FOLLOW_MOUSE.store(cfg.focus_follows_mouse, Ordering::Relaxed);
+    AUTO_PAUSE_FS.store(cfg.auto_pause_fullscreen, Ordering::Relaxed);
+    let tray_was = TRAY_ICON_ENABLED.swap(cfg.tray_icon, Ordering::AcqRel);
+    if tray_was != cfg.tray_icon {
+        let th = TRAY_HWND.load(Ordering::Acquire);
+        if th != 0 {
+            unsafe { tray_sync_async(hwnd_from(th)) };
+        }
+    }
     // Logged at startup and on each reload: which placement mode ran is the
     // first question for a misplaced-window report.
     ASYNC_WINDOW_POS.store(cfg.async_window_pos, Ordering::Relaxed);
@@ -5004,6 +5092,9 @@ struct Manager {
     focused_mon: usize,
     primary: usize, // index of the main monitor; workspace 1 starts here
     tiling: bool,
+    manual_paused: bool,
+    auto_paused: bool,
+    tiling_before_pause: bool,
     cfg: Config,
     // HMONITOR a launched terminal/browser should land on (the cursor's monitor at
     // launch time); consumed by the next Add. 0 = none.
@@ -5022,6 +5113,10 @@ struct Manager {
 }
 
 impl Manager {
+    fn is_paused(&self) -> bool {
+        self.manual_paused || self.auto_paused
+    }
+
     fn mon_by_hmon(&self, raw: isize) -> Option<usize> {
         self.monitors.iter().position(|m| m.hmon == raw)
     }
@@ -5684,6 +5779,96 @@ unsafe fn app_fullscreen(h: isize, slot: RECT) -> bool {
         nearest_monitor_info(&slot).map(|mi| mi.rcMonitor),
         sent,
     )
+}
+
+/// True when `hwnd` is a visible borderless/exclusive fullscreen window (covers
+/// its monitor rect without being a regular maximized window). Used by
+/// `auto_pause_fullscreen` so maximized editors/browsers do not trigger game mode.
+unsafe fn is_true_fullscreen_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null()
+        || !is_app_surface(hwnd)
+        || IsIconic(hwnd).as_bool()
+        || IsZoomed(hwnd).as_bool()
+    {
+        return false;
+    }
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return false;
+    }
+    rect_covers_monitor(rect, mi.rcMonitor)
+}
+
+/// Apply effective pause state (`manual_paused || auto_paused`) to hooks,
+/// tiling, popups and tray tooltip. Manager thread only.
+unsafe fn apply_pause_state(mgr: &mut Manager) {
+    let want = mgr.is_paused();
+    let was = PAUSED.swap(want, Ordering::AcqRel);
+    if want == was {
+        return;
+    }
+    TRAY_PAUSED.store(want, Ordering::Release);
+    if want {
+        // Close any open popups, cancel drags/glides, reset latched keys.
+        if LAUNCHER_OPEN.load(Ordering::Relaxed) {
+            let h = LAUNCHER_HWND.load(Ordering::Relaxed);
+            if h != 0 {
+                let _ = PostMessageW(hwnd_from(h), WM_LAUNCHER, WPARAM(LA_CLOSE), LPARAM(0));
+            }
+        }
+        if SYSMENU_OPEN.load(Ordering::Relaxed) {
+            let h = SYSMENU_HWND.load(Ordering::Relaxed);
+            if h != 0 {
+                let _ = PostMessageW(hwnd_from(h), WM_SYSMENU, WPARAM(SM_CLOSE), LPARAM(0));
+            }
+        }
+        if ANY_DRAG.swap(false, Ordering::AcqRel) {
+            hide_marker();
+        }
+        cancel_glide();
+        let marker = MARKER_HWND.load(Ordering::Relaxed);
+        if marker != 0 {
+            let _ = PostMessageW(hwnd_from(marker), WM_KEYS_RESET, WPARAM(0), LPARAM(0));
+        }
+        mgr.tiling_before_pause = mgr.tiling;
+        mgr.tiling = false;
+        unpark_all(mgr);
+        log_info!(
+            "Astur paused (game mode: manual={} auto={})",
+            mgr.manual_paused,
+            mgr.auto_paused
+        );
+    } else {
+        mgr.tiling = mgr.tiling_before_pause;
+        if mgr.tiling {
+            ensure_visible_all(mgr);
+            retile_all(mgr);
+            style_all(mgr);
+        }
+        log_info!("Astur resumed");
+    }
+    let th = TRAY_HWND.load(Ordering::Acquire);
+    if th != 0 && TRAY_ICON_ENABLED.load(Ordering::Acquire) {
+        tray_sync_async(hwnd_from(th));
+    }
+}
+
+/// Update `auto_paused` from the current foreground window when
+/// `auto_pause_fullscreen` is enabled.
+unsafe fn check_auto_pause(mgr: &mut Manager) {
+    let want = mgr.cfg.auto_pause_fullscreen && is_true_fullscreen_window(GetForegroundWindow());
+    if mgr.auto_paused != want {
+        mgr.auto_paused = want;
+        apply_pause_state(mgr);
+    }
 }
 
 /// Monitor occupied by this visible maximized/fullscreen app, if any.
@@ -6782,6 +6967,12 @@ unsafe fn ipc_dispatch(line: &str) -> String {
         "focus_next" => push_cmd(Cmd::FocusDir(1)),
         "focus_prev" => push_cmd(Cmd::FocusDir(-1)),
         "toggle_tiling" => push_cmd(Cmd::ToggleTiling),
+        "toggle_pause" => push_cmd(Cmd::TogglePause),
+        "pause" => push_cmd(Cmd::SetPaused(true)),
+        "resume" => push_cmd(Cmd::SetPaused(false)),
+        "check_update" => {
+            trigger_update_check(true);
+        }
         "toggle_float" => push_cmd(Cmd::ToggleFloat),
         "close" => push_cmd(Cmd::CloseFocused),
         "promote_master" => push_cmd(Cmd::PromoteMaster),
@@ -6818,14 +7009,15 @@ unsafe fn ipc_dispatch(line: &str) -> String {
         "layouts" => return yasb::layouts_reply(),
         "status" => {
             return format!(
-                "ok windows={} launcher={} system_menu={}\n",
+                "ok windows={} paused={} launcher={} system_menu={}\n",
                 MANAGED.lock().unwrap().len(),
+                PAUSED.load(Ordering::Acquire),
                 LAUNCHER_OPEN.load(Ordering::Relaxed),
                 SYSMENU_OPEN.load(Ordering::Relaxed)
             );
         }
         "help" => {
-            return "ok switch move focus_next focus_prev toggle_tiling toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status layouts focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
+            return "ok switch move focus_next focus_prev toggle_tiling toggle_pause pause resume check_update toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status layouts focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
         }
         // The scrolling actions, the same list as extra_hotkeys.
         other => match scroll_action(other) {
@@ -13091,6 +13283,9 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
         "shrink_master" => Some(Cmd::ResizeMaster(-0.05)),
         "grow_master" => Some(Cmd::ResizeMaster(0.05)),
         "toggle_tiling" => Some(Cmd::ToggleTiling),
+        "toggle_pause" => Some(Cmd::TogglePause),
+        "pause" => Some(Cmd::SetPaused(true)),
+        "resume" => Some(Cmd::SetPaused(false)),
         "toggle_float" => Some(Cmd::ToggleFloat),
         "close" | "close_window" => Some(Cmd::CloseFocused),
         "terminal" => Some(Cmd::LaunchTerminal),
@@ -13126,6 +13321,7 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
         "launcher" => open_launcher_popup(),
         "system_menu" => open_system_popup(),
         "reload" => reload_config_now(),
+        "check_update" => trigger_update_check(true),
         _ => {}
     }
 }
@@ -13896,6 +14092,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             if g.wm || g.style {
                 style_all(mgr);
             }
+            check_auto_pause(mgr);
         }
         Cmd::FocusDir(d) => {
             if !mgr.tiling {
@@ -14083,6 +14280,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
         }
         Cmd::ToggleTiling => {
+            if mgr.is_paused() {
+                mgr.tiling_before_pause = !mgr.tiling_before_pause;
+                return;
+            }
             // Flip tiling only. Workspaces stay intact so Alt+1..9 keeps working
             // whether tiling is on or off; turning it back on re-applies layout.
             mgr.tiling = !mgr.tiling;
@@ -14104,6 +14305,25 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // stay off screen for good (hidden ones too, once shown).
                 unpark_all(mgr);
             }
+        }
+        Cmd::TogglePause => {
+            if mgr.is_paused() {
+                mgr.manual_paused = false;
+                mgr.auto_paused = false;
+            } else {
+                mgr.manual_paused = true;
+            }
+            apply_pause_state(mgr);
+        }
+        Cmd::SetPaused(want) => {
+            mgr.manual_paused = want;
+            if !want {
+                mgr.auto_paused = false;
+            }
+            apply_pause_state(mgr);
+        }
+        Cmd::CheckAutoPause => {
+            check_auto_pause(mgr);
         }
         Cmd::ToggleFloat => {
             if !mgr.tiling {
@@ -19331,7 +19551,7 @@ fn focus_follow_worker() {
     };
     loop {
         std::thread::sleep(std::time::Duration::from_millis(16));
-        if !FOLLOW_MOUSE.load(Ordering::Relaxed) {
+        if !FOLLOW_MOUSE.load(Ordering::Relaxed) || PAUSED.load(Ordering::Acquire) {
             last = 0;
             continue;
         }
@@ -19611,16 +19831,21 @@ fn apply_bar_statics(cfg: &Config) {
     BAR_RADIUS.store(cfg.bar_radius as isize, Ordering::Relaxed);
     BAR_AUTOHIDE.store(cfg.bar_autohide, Ordering::Relaxed);
     BAR_WHEEL_WS.store(cfg.bar_wheel_ws, Ordering::Relaxed);
-    NET_ON.store(cfg.bar_show_net, Ordering::Relaxed);
-    VOL_ON.store(cfg.bar_show_volume, Ordering::Relaxed);
-    MEDIA_ON.store(cfg.media_enabled && cfg.bar_show_media, Ordering::Relaxed);
+    let bar_active = legacy_bar(cfg) && cfg.bar_height > 0;
+    NET_ON.store(bar_active && cfg.bar_show_net, Ordering::Relaxed);
+    VOL_ON.store(bar_active && cfg.bar_show_volume, Ordering::Relaxed);
+    MEDIA_ON.store(
+        bar_active && cfg.media_enabled && cfg.bar_show_media,
+        Ordering::Relaxed,
+    );
     STATS_ON.store(
-        cfg.bar_show_cpu
-            || cfg.bar_show_mem
-            || cfg.bar_show_battery
-            || cfg.bar_show_net
-            || cfg.bar_show_volume
-            || (cfg.media_enabled && cfg.bar_show_media),
+        bar_active
+            && (cfg.bar_show_cpu
+                || cfg.bar_show_mem
+                || cfg.bar_show_battery
+                || cfg.bar_show_net
+                || cfg.bar_show_volume
+                || (cfg.media_enabled && cfg.bar_show_media)),
         Ordering::Relaxed,
     );
     let listed = |w: &str| bar_shows(cfg, w);
@@ -19952,6 +20177,8 @@ fn config_watcher(unread: bool) {
         apply_hook_config(&cfg);
         apply_theme(&cfg);
         apply_bar_statics(&cfg);
+        sync_auto_launch_async(cfg.auto_launch);
+        notify_update_config_changed();
         let launcher = LAUNCHER_HWND.load(Ordering::Relaxed);
         if launcher != 0 && groups.launcher {
             unsafe {
@@ -19993,6 +20220,9 @@ fn manager_loop(cfg: Config) {
             focused_mon: primary,
             primary,
             tiling: cfg.start_tiled,
+            manual_paused: false,
+            auto_paused: false,
+            tiling_before_pause: cfg.start_tiled,
             cfg,
             pending_launch_mon: 0,
             natural: HashMap::new(),
@@ -20744,6 +20974,9 @@ unsafe extern "system" fn win_event_proc(
     };
     if fullscreen_changed {
         request_bar_mode_refresh();
+        if AUTO_PAUSE_FS.load(Ordering::Relaxed) {
+            push_cmd(Cmd::CheckAutoPause);
+        }
     }
     match event {
         EVENT_OBJECT_SHOW => {
@@ -20815,6 +21048,9 @@ unsafe extern "system" fn win_event_proc(
                 return;
             }
             LAST_FG_MS.store(now_ms(), Ordering::Relaxed);
+            if AUTO_PAUSE_FS.load(Ordering::Relaxed) {
+                push_cmd(Cmd::CheckAutoPause);
+            }
             push_cmd(Cmd::Focused(h));
             if show_needs_add(SUPPRESS.load(Ordering::Relaxed), is_managed(h)) {
                 push_cmd(Cmd::Add(h, event));
@@ -24192,6 +24428,13 @@ unsafe extern "system" fn launcher_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPAR
                 }
                 LA_CLIP_WATCH => clip_watch_sync(h),
                 LA_REFRESH => {
+                    if !LAUNCHER_ENABLED.load(Ordering::Relaxed) {
+                        let mut st = LAUNCHER_STATE.lock().unwrap();
+                        st.all.clear();
+                        st.filtered.clear();
+                        st.loaded = false;
+                        return LRESULT(0);
+                    }
                     let apps = launcher_enumerate();
                     let n = apps.len();
                     let sizes = launcher_icon_sizes();
@@ -24574,9 +24817,9 @@ fn launcher_thread() {
         );
         // COM for the shell enumeration + icon resolution this thread does.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // Enumerate apps now, in the idle window before the first Alt+Space, so the
-        // first open is instant (AppsFolder enumeration can take a beat).
-        {
+        // Only scan Start Menu / AppsFolder and extract app icons when the
+        // launcher is enabled; otherwise stay completely idle until enabled.
+        if LAUNCHER_ENABLED.load(Ordering::Relaxed) {
             let apps = launcher_enumerate();
             let n = apps.len();
             {
@@ -24649,6 +24892,7 @@ enum SysAct {
     Shutdown,
     OpenConfig,
     OpenSettings,
+    TogglePause,
     Reload,
     RestartAstur,
     Screenshot,
@@ -24695,6 +24939,16 @@ fn builtin_sys_item(id: &str, wallpaper_dir: &str) -> Option<SysItem> {
             "Open config folder",
             "folder",
             SysAct::OpenConfig,
+            false,
+        )),
+        "pause" => Some(sys_action(
+            if PAUSED.load(Ordering::Acquire) {
+                "Resume Astur"
+            } else {
+                "Pause (Game mode)"
+            },
+            "setup",
+            SysAct::TogglePause,
             false,
         )),
         "reload" => Some(sys_action(
@@ -24924,6 +25178,8 @@ unsafe fn apply_config_full(cfg: Config) {
     }
     // Full, never diffed: an explicit reload (IPC, system menu, extra hotkey)
     // is the user's recovery tool for windows left mis-styled.
+    sync_auto_launch_async(cfg.auto_launch);
+    notify_update_config_changed();
     push_cmd(Cmd::Reload(Box::new(cfg), true));
     let hm = MARKER_HWND.load(Ordering::Relaxed);
     if hm != 0 {
@@ -24954,6 +25210,7 @@ unsafe fn sysmenu_exec(act: SysAct) {
             let _ = ExitWindowsEx(EWX_SHUTDOWN | EWX_FORCEIFHUNG, SHUTDOWN_REASON(0));
         }
         SysAct::OpenSettings => tray_open_settings(),
+        SysAct::TogglePause => push_cmd(Cmd::TogglePause),
         SysAct::OpenConfig => {
             if let Some(dir) = config_path("ASTUR_CONFIG", "astur.conf").parent() {
                 launcher_launch(&dir.to_string_lossy());
@@ -25533,13 +25790,20 @@ fn focus_sink_thread() {
 
 // =========================================================================
 // System tray icon (Astur Full): the control surface when there's no console.
-// Left/double-click -> Settings; right-click -> Settings / Quit. Quit restores
-// all managed windows then exits. See plan/editions.md.
+// Left/double-click -> Settings (or astur.conf in default editor); right-click
+// -> Pause / Check for updates / Settings / Quit. Controlled by `tray_icon`
+// in astur.conf (hot-reloaded).
 // =========================================================================
 
 const WM_TRAY: u32 = WM_USER + 20;
 const TRAY_SETTINGS: usize = 1;
 const TRAY_QUIT: usize = 2;
+const TRAY_PAUSE: usize = 3;
+const TRAY_UPDATE: usize = 4;
+
+static TRAY_ICON_ENABLED: AtomicBool = AtomicBool::new(true);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_PAUSED: AtomicBool = AtomicBool::new(false);
 
 // The Astur logo (site favicon, 32x32 transparent), embedded so the tray icon needs
 // no external file or resource compiler.
@@ -25564,6 +25828,11 @@ unsafe fn tray_icon_free(icon: HICON) {
 }
 
 unsafe fn tray_add(hwnd: HWND) {
+    let tip = if TRAY_PAUSED.load(Ordering::Acquire) {
+        "Astur (Paused)"
+    } else {
+        "Astur"
+    };
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -25573,10 +25842,14 @@ unsafe fn tray_add(hwnd: HWND) {
         hIcon: tray_icon(),
         ..Default::default()
     };
-    for (i, c) in "Astur".encode_utf16().enumerate().take(127) {
+    for (i, c) in tip.encode_utf16().enumerate().take(127) {
         nid.szTip[i] = c;
     }
-    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    // NIM_ADD fails when the icon is already shown; fall back to NIM_MODIFY so
+    // tooltip changes ("Astur" <-> "Astur (Paused)") update in place.
+    if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
     // The shell keeps its own copy.
     tray_icon_free(nid.hIcon);
 }
@@ -25614,26 +25887,31 @@ impl Coalesce {
 
 static TRAY_READDS: Coalesce = Coalesce::new();
 
-/// `tray_add` on a worker thread, for the tray window's own messages:
-/// Shell_NotifyIconW waits for the taskbar to answer, and this window lives on
-/// the main thread, which pumps the low-level hooks. A taskbar that has only
-/// just started may be slow, and Windows drops hooks that stall. Elevated, any
-/// process can send those messages: one worker however many arrive, and none
-/// if the thread cannot start, never an add on this thread.
-unsafe fn tray_add_async(hwnd: HWND) {
+unsafe fn tray_sync(hwnd: HWND) {
+    if TRAY_ICON_ENABLED.load(Ordering::Acquire) {
+        tray_add(hwnd);
+    } else {
+        tray_remove(hwnd);
+    }
+}
+
+/// Sync tray icon visibility/tooltip on a worker thread, serialized through
+/// `TRAY_READDS`: Shell_NotifyIconW waits for the taskbar to answer, and the
+/// tray window lives on the main thread, which pumps the low-level hooks.
+unsafe fn tray_sync_async(hwnd: HWND) {
     if !TRAY_READDS.request() {
         return;
     }
     let raw = hwnd.0 as isize;
     let spawned = std::thread::Builder::new()
-        .name("tray-add".to_string())
-        .spawn(move || TRAY_READDS.run(|| unsafe { tray_add(hwnd_from(raw)) }));
+        .name("tray-sync".to_string())
+        .spawn(move || TRAY_READDS.run(|| unsafe { tray_sync(hwnd_from(raw)) }));
     if spawned.is_err() {
         TRAY_READDS.abandon();
         // With no log worker yet, logging would start one, and `spawn_named`
         // panics when it cannot.
         if LOG_WORKER.get().is_some() {
-            log_error!("cannot start a thread to add the tray icon again");
+            log_error!("cannot start a thread to update the tray icon");
         }
     }
 }
@@ -25648,46 +25926,81 @@ unsafe fn tray_remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+/// Open `astur.conf` in the user's default editor for `.conf`, falling back to
+/// `notepad.exe` when `.conf` has no file association.
+unsafe fn open_config_in_default_editor() {
+    let cfg_path = config_path("ASTUR_CONFIG", "astur.conf");
+    if !cfg_path.exists() {
+        if let Some(parent) = cfg_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&cfg_path, config::default_config_text());
+    }
+    log_info!("opening config in default editor: {}", cfg_path.display());
+    let path_str = cfg_path.to_string_lossy();
+    // Initialize STA COM and pass SEE_MASK_NOASYNC because this runs on the
+    // short-lived `tray-settings` worker thread; without them, ShellExecute
+    // aborts when the thread exits before Explorer resolves the UserChoice app.
+    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    if uac_elevated() {
+        shell_execute_unelevated(&path_str, "", SW_SHOW.0);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        return;
+    }
+    let wpath: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: PCWSTR(op.as_ptr()),
+        lpFile: PCWSTR(wpath.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    let ok = ShellExecuteExW(&mut sei).is_ok();
+    if com.is_ok() {
+        CoUninitialize();
+    }
+    if !ok {
+        log_info!("no default editor for .conf; falling back to notepad.exe");
+        let _ = std::process::Command::new("notepad.exe")
+            .arg(&cfg_path)
+            .spawn();
+    }
+}
+
 /// Launch the sibling settings GUI (`astur-settings.exe` next to this exe),
-/// or bring the open one forward: a second instance exits on its
-/// single-instance lock with no window, so with Settings on another
-/// workspace, minimised or behind, the click looked dead. ActivateWindow
-/// switches to its workspace, restores and focuses it. The exe check keeps
-/// a same-titled window (FindWindowW ignores case: the "Astur settings"
-/// error box below) from matching.
+/// or bring the open one forward. When `astur-settings.exe` is not present
+/// (standalone portable install), open `astur.conf` in the default editor.
 unsafe fn tray_open_settings() {
     let open = FindWindowW(PCWSTR::null(), w!("Astur Settings")).unwrap_or_default();
     if !open.0.is_null() && window_exe(open).is_some_and(|e| floats_by_default(&e)) {
         push_cmd(Cmd::ActivateWindow(open.0 as isize));
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else { return };
-    let path = dir.join("astur-settings.exe");
-    let Err(error) = std::process::Command::new(&path).spawn() else {
-        return;
-    };
-    let message = format!(
-        "Could not open settings GUI.\r\n\r\nExpected:\r\n{}\r\n\r\n{}\r\n\r\nSource build:\r\ncargo build --release",
-        path.display(),
-        error
-    );
-    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = MessageBoxW(
-        None,
-        PCWSTR(text.as_ptr()),
-        w!("Astur settings"),
-        MB_OK | MB_ICONERROR,
-    );
+    let settings_exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("astur-settings.exe")));
+    if let Some(path) = settings_exe.filter(|p| p.is_file()) {
+        match std::process::Command::new(&path).spawn() {
+            Ok(_) => return,
+            Err(error) => {
+                log_error!(
+                    "could not launch {}: {error}; opening astur.conf instead",
+                    path.display()
+                );
+            }
+        }
+    }
+    open_config_in_default_editor();
 }
 
 /// `tray_open_settings` on its own thread. The tray window lives on the main
 /// thread, which pumps the low-level hooks: process creation there (image
 /// load, AV scan; an estimated 5-50 ms, not measured) stalled every mouse and
-/// key event for its duration. The error MessageBox runs its own modal loop,
-/// so it is fine on the worker.
+/// key event for its duration.
 unsafe fn tray_open_settings_async() {
     let spawned = std::thread::Builder::new()
         .name("tray-settings".to_string())
@@ -25705,8 +26018,10 @@ fn tray_readd_msg(msg: u32, taskbar_created: u32) -> bool {
 
 unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if tray_readd_msg(msg, TRAY_TASKBAR_MSG.load(Ordering::Relaxed)) {
-        // Refused, harmlessly, by a taskbar that still has the icon.
-        tray_add_async(h);
+        // Only re-add after Explorer restarts when the tray icon is enabled.
+        if TRAY_ICON_ENABLED.load(Ordering::Acquire) {
+            tray_sync_async(h);
+        }
         return LRESULT(0);
     }
     if msg == WM_TRAY {
@@ -25716,8 +26031,17 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             tray_open_settings_async();
         } else if event == WM_RBUTTONUP {
             if let Ok(menu) = CreatePopupMenu() {
+                let pause_label = if PAUSED.load(Ordering::Acquire) {
+                    "Resume Astur\0"
+                } else {
+                    "Pause (Game mode)\0"
+                };
+                let sp: Vec<u16> = pause_label.encode_utf16().collect();
+                let su: Vec<u16> = "Check for updates\0".encode_utf16().collect();
                 let s1: Vec<u16> = "Settings\0".encode_utf16().collect();
                 let s2: Vec<u16> = "Quit\0".encode_utf16().collect();
+                let _ = AppendMenuW(menu, MF_STRING, TRAY_PAUSE, PCWSTR(sp.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, TRAY_UPDATE, PCWSTR(su.as_ptr()));
                 let _ = AppendMenuW(menu, MF_STRING, TRAY_SETTINGS, PCWSTR(s1.as_ptr()));
                 let _ = AppendMenuW(menu, MF_STRING, TRAY_QUIT, PCWSTR(s2.as_ptr()));
                 let mut pt = POINT::default();
@@ -25735,6 +26059,8 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 );
                 let _ = DestroyMenu(menu);
                 match cmd.0 as usize {
+                    TRAY_PAUSE => push_cmd(Cmd::TogglePause),
+                    TRAY_UPDATE => trigger_update_check(true),
                     TRAY_SETTINGS => tray_open_settings_async(),
                     TRAY_QUIT => {
                         tray_remove(h);
@@ -25751,8 +26077,9 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     DefWindowProcW(h, msg, w, l)
 }
 
-/// Register + create the hidden tray window and add the tray icon. Returns its HWND.
-unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
+/// Register + create the hidden tray window and optionally add the tray icon.
+/// Always creates the hidden window so toggling `tray_icon` hot-reloads live.
+unsafe fn setup_tray(hinst: HINSTANCE, show_icon: bool) -> Option<HWND> {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(tray_wndproc),
         hInstance: hinst,
@@ -25775,6 +26102,8 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
         None,
     )
     .ok()?;
+    TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
+    TRAY_ICON_ENABLED.store(show_icon, Ordering::Release);
     // The marker registers the same name later and gets the same number; this
     // window is made first and keeps its own copy. Elevated, UIPI would drop
     // the broadcast from a medium-IL taskbar unless allowed, as for the marker.
@@ -25783,8 +26112,857 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
     if taskbar_created != 0 && process_elevated() {
         let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
     }
-    tray_add(hwnd);
+    if show_icon {
+        tray_add(hwnd);
+    }
     Some(hwnd)
+}
+
+// =========================================================================
+// Auto-launch at login (HKCU\Software\Microsoft\Windows\CurrentVersion\Run)
+// =========================================================================
+
+const AUTO_LAUNCH_SUBKEY: windows::core::PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const AUTO_LAUNCH_VALUE: windows::core::PCWSTR = w!("Astur");
+
+/// Command string stored in HKCU\...\Run for `exe`.
+fn auto_launch_command(exe: &std::path::Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+/// Read the current `"Astur"` Run registry entry, if present.
+unsafe fn read_auto_launch_value() -> Option<String> {
+    let mut size: u32 = 0;
+    let status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        AUTO_LAUNCH_SUBKEY,
+        AUTO_LAUNCH_VALUE,
+        RRF_RT_REG_SZ,
+        None,
+        None,
+        Some(&mut size),
+    );
+    if status.is_err() || size < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    if RegGetValueW(
+        HKEY_CURRENT_USER,
+        AUTO_LAUNCH_SUBKEY,
+        AUTO_LAUNCH_VALUE,
+        RRF_RT_REG_SZ,
+        None,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        Some(&mut size),
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Synchronize HKCU\...\Run\"Astur" with `enabled`. Checks existing value first
+/// so unchanged configs perform zero registry writes.
+unsafe fn sync_auto_launch(enabled: bool) {
+    let current = read_auto_launch_value();
+    if enabled {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let desired = auto_launch_command(&exe);
+        if current.as_deref() == Some(desired.as_str()) {
+            return;
+        }
+        let mut key = HKEY::default();
+        if let Err(e) = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            AUTO_LAUNCH_SUBKEY,
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok()
+        {
+            log_error!("auto_launch: cannot open Run registry key: {e}");
+            return;
+        }
+        let wide: Vec<u16> = desired.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+        let r = RegSetValueExW(key, AUTO_LAUNCH_VALUE, 0, REG_SZ, Some(bytes));
+        let _ = RegCloseKey(key);
+        if let Err(e) = r.ok() {
+            log_error!("auto_launch: failed to write Run value: {e}");
+        } else {
+            log_info!("auto_launch enabled: {desired}");
+        }
+    } else if current.is_some() {
+        let mut key = HKEY::default();
+        if let Err(e) = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            AUTO_LAUNCH_SUBKEY,
+            0,
+            KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok()
+        {
+            log_error!("auto_launch: cannot open Run registry key: {e}");
+            return;
+        }
+        let r = RegDeleteValueW(key, AUTO_LAUNCH_VALUE);
+        let _ = RegCloseKey(key);
+        if let Err(e) = r.ok() {
+            if r != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                log_error!("auto_launch: failed to remove Run value: {e}");
+            }
+        } else {
+            log_info!("auto_launch disabled");
+        }
+    }
+}
+
+fn sync_auto_launch_async(enabled: bool) {
+    let _ = std::thread::Builder::new()
+        .name("auto-launch".to_string())
+        .spawn(move || unsafe { sync_auto_launch(enabled) });
+}
+
+// =========================================================================
+// Auto-update via GitHub Releases (WinHTTP, zero extra crates)
+// =========================================================================
+
+const UPDATE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const UPDATE_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+const UPDATE_MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+const UPDATE_MAX_EXE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReleaseAsset {
+    name: String,
+    download_url: String,
+    sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReleaseInfo {
+    tag_name: String,
+    html_url: String,
+    portable_asset: Option<ReleaseAsset>,
+    installer_asset: Option<ReleaseAsset>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateTarget<'a> {
+    Portable(&'a ReleaseAsset),
+    Installer(&'a ReleaseAsset),
+}
+
+fn parse_release_asset(a: &serde_json::Value) -> Option<ReleaseAsset> {
+    let name = a.get("name")?.as_str()?;
+    let download_url = a.get("browser_download_url")?.as_str()?.to_string();
+    if !allowed_download_host(&download_url) {
+        return None;
+    }
+    let sha256 = a
+        .get("digest")
+        .and_then(|d| d.as_str())
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    Some(ReleaseAsset {
+        name: name.to_string(),
+        download_url,
+        sha256,
+    })
+}
+
+/// Pure FIPS 180-4 SHA-256 returning lowercase hex, used to verify downloaded
+/// GitHub release assets against the release's `sha256:` digest.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut buf = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    buf.extend_from_slice(data);
+    buf.push(0x80);
+    while (buf.len() % 64) != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in buf.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+/// Only allow HTTPS downloads from GitHub's own domains.
+fn allowed_download_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+    let host = host.split(':').next().unwrap_or("");
+    host == "github.com"
+        || host == "api.github.com"
+        || host.ends_with(".github.com")
+        || host.ends_with(".githubusercontent.com")
+}
+
+/// Parse GitHub's `/repos/{owner}/{repo}/releases/latest` JSON payload.
+fn parse_github_release(json: &str) -> Option<ReleaseInfo> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tag_name = val.get("tag_name")?.as_str()?.trim().to_string();
+    if tag_name.is_empty() {
+        return None;
+    }
+    let html_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut portable_asset = None;
+    let mut installer_asset = None;
+    if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
+        for a in assets {
+            let Some(name) = a.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let lc = name.to_ascii_lowercase();
+            if portable_asset.is_none() && (lc == "astur-windows-x64.exe" || lc == "astur.exe") {
+                portable_asset = parse_release_asset(a);
+            } else if installer_asset.is_none()
+                && lc.starts_with("astur-setup")
+                && lc.ends_with(".exe")
+            {
+                installer_asset = parse_release_asset(a);
+            }
+        }
+    }
+    Some(ReleaseInfo {
+        tag_name,
+        html_url,
+        portable_asset,
+        installer_asset,
+    })
+}
+
+/// True when `exe` is part of an installer layout (sibling `astur-settings.exe`
+/// or Inno Setup `unins000.exe`).
+fn is_installer_build(exe: &std::path::Path) -> bool {
+    exe.parent().is_some_and(|dir| {
+        dir.join("astur-settings.exe").is_file() || dir.join("unins000.exe").is_file()
+    })
+}
+
+/// Pick the matching release asset for this install type so an installer build
+/// upgrades all bundled binaries (`Astur.exe`, `astur-settings.exe`, `rsb.exe`)
+/// together and a portable build swaps only its standalone exe.
+fn select_update_asset(rel: &ReleaseInfo, installer_build: bool) -> Option<UpdateTarget<'_>> {
+    if installer_build {
+        rel.installer_asset.as_ref().map(UpdateTarget::Installer)
+    } else {
+        rel.portable_asset.as_ref().map(UpdateTarget::Portable)
+    }
+}
+
+/// HTTPS GET via Windows' built-in WinHTTP (honors system proxy & TLS root
+/// store, rejects HTTPS->HTTP redirects, bounds response size).
+fn winhttp_get(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    if !allowed_download_host(url) {
+        return Err(format!("refused URL outside GitHub: {url}"));
+    }
+    struct HInternet(*mut c_void);
+    impl Drop for HInternet {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let mut host_buf = [0u16; 256];
+        let mut path_buf = [0u16; 2048];
+        let mut comps = URL_COMPONENTS {
+            dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
+            lpszHostName: windows::core::PWSTR(host_buf.as_mut_ptr()),
+            dwHostNameLength: host_buf.len() as u32,
+            lpszUrlPath: windows::core::PWSTR(path_buf.as_mut_ptr()),
+            dwUrlPathLength: path_buf.len() as u32,
+            ..Default::default()
+        };
+        let url_w: Vec<u16> = url.encode_utf16().collect();
+        WinHttpCrackUrl(&url_w, 0, &mut comps).map_err(|e| format!("bad URL: {e}"))?;
+        let host_len = comps.dwHostNameLength as usize;
+        let path_len = comps.dwUrlPathLength as usize;
+        let mut host_w = host_buf[..host_len].to_vec();
+        host_w.push(0);
+        let mut path_w = if path_len == 0 {
+            vec![b'/' as u16]
+        } else {
+            path_buf[..path_len].to_vec()
+        };
+        path_w.push(0);
+
+        let ua: Vec<u16> = format!("Astur/{}\0", env!("CARGO_PKG_VERSION"))
+            .encode_utf16()
+            .collect();
+        let session = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen failed".to_string());
+        }
+        let session = HInternet(session);
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let _ = WinHttpSetOption(
+            Some(session.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&policy.to_ne_bytes()),
+        );
+
+        let conn = WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), comps.nPort, 0);
+        if conn.is_null() {
+            return Err("WinHttpConnect failed".to_string());
+        }
+        let conn = HInternet(conn);
+
+        let req = WinHttpOpenRequest(
+            conn.0,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            return Err("WinHttpOpenRequest failed".to_string());
+        }
+        let req = HInternet(req);
+
+        let headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
+        WinHttpSendRequest(req.0, Some(&headers), None, 0, 0, 0)
+            .map_err(|e| format!("request failed: {e}"))?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut())
+            .map_err(|e| format!("response failed: {e}"))?;
+
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("status query failed: {e}"))?;
+        if status != 200 {
+            return Err(format!("HTTP {status}"));
+        }
+
+        let mut body = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            WinHttpQueryDataAvailable(req.0, &mut avail)
+                .map_err(|e| format!("query data failed: {e}"))?;
+            if avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(65_536);
+            if body.len().saturating_add(want) > max_bytes {
+                return Err("response exceeded size limit".to_string());
+            }
+            let start = body.len();
+            body.resize(start + want, 0);
+            let mut read: u32 = 0;
+            WinHttpReadData(
+                req.0,
+                body[start..].as_mut_ptr() as *mut c_void,
+                want as u32,
+                &mut read,
+            )
+            .map_err(|e| format!("read failed: {e}"))?;
+            body.truncate(start + read as usize);
+            if read == 0 {
+                break;
+            }
+        }
+        Ok(body)
+    }
+}
+
+fn fetch_latest_release(repo: &str) -> Result<ReleaseInfo, String> {
+    if !config::valid_github_repo(repo) {
+        return Err(format!("invalid auto_update_repo: {repo}"));
+    }
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let body = winhttp_get(&url, "application/vnd.github+json", UPDATE_MAX_JSON_BYTES)?;
+    let text = String::from_utf8(body).map_err(|_| "GitHub response was not UTF-8".to_string())?;
+    parse_github_release(&text).ok_or_else(|| "could not parse GitHub release JSON".to_string())
+}
+
+/// Replace `exe` on disk with `bytes` after checking PE signature and optional
+/// SHA-256 digest. Renames the running exe to `.old` (Windows allows renaming a
+/// running image, just not overwriting it in place) and rolls back on failure.
+fn stage_and_swap_exe(
+    exe: &std::path::Path,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    if bytes.len() < 64 || &bytes[..2] != b"MZ" {
+        return Err("downloaded file is not a valid Windows executable".to_string());
+    }
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_hex(bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "SHA-256 mismatch (expected {expected}, got {actual})"
+            ));
+        }
+    }
+    let new_path = exe.with_extension("exe.new");
+    let old_path = exe.with_extension("exe.old");
+    std::fs::write(&new_path, bytes)
+        .map_err(|e| format!("cannot write {}: {e}", new_path.display()))?;
+    let _ = std::fs::remove_file(&old_path);
+    if let Err(e) = std::fs::rename(exe, &old_path) {
+        let _ = std::fs::remove_file(&new_path);
+        return Err(format!("cannot move current exe aside: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&new_path, exe) {
+        let _ = std::fs::rename(&old_path, exe);
+        let _ = std::fs::remove_file(&new_path);
+        return Err(format!("cannot move new exe into place: {e}"));
+    }
+    Ok(())
+}
+
+/// Remove a leftover `.exe.old` from a previous self-update.
+fn cleanup_old_update_exe() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = exe.with_extension("exe.old");
+        if old.exists() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+/// Validate PE signature and optional SHA-256 digest, then write the downloaded
+/// Inno Setup installer to `dir`.
+fn stage_installer_exe(
+    dir: &std::path::Path,
+    tag: &str,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    if bytes.len() < 64 || &bytes[..2] != b"MZ" {
+        return Err("downloaded installer is not a valid Windows executable".to_string());
+    }
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_hex(bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "SHA-256 mismatch (expected {expected}, got {actual})"
+            ));
+        }
+    }
+    let clean_tag: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let suffix = clean_tag.trim_start_matches('.');
+    let suffix = if suffix.is_empty() { "latest" } else { suffix };
+    let path = dir.join(format!("Astur-Setup-{suffix}.exe"));
+    std::fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Command-line string passed to `cmd.exe` via `raw_arg` for the installer
+/// hand-off. All file paths travel in environment variables so spaces or shell
+/// metacharacters in usernames/paths never get parsed as commands.
+fn installer_handoff_raw_args(verysilent: bool) -> &'static str {
+    if verysilent {
+        r#"/C call "%ASTUR_UPD_INSTALLER%" /VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART /DIR="%ASTUR_UPD_DIR%" & start "" "%ASTUR_UPD_EXE%" & del /f /q "%ASTUR_UPD_INSTALLER%""#
+    } else {
+        r#"/C call "%ASTUR_UPD_INSTALLER%" /SILENT /CLOSEAPPLICATIONS /NORESTART /DIR="%ASTUR_UPD_DIR%" & start "" "%ASTUR_UPD_EXE%" & del /f /q "%ASTUR_UPD_INSTALLER%""#
+    }
+}
+
+/// Download `asset` (`Astur-Setup-*.exe`), verify PE + SHA-256, hand off to a
+/// hidden `cmd.exe` runner that runs Inno Setup silently, relaunches `Astur.exe`
+/// (bypassing Inno's `skipifsilent`), and removes the temp installer.
+unsafe fn install_installer_update(
+    asset: &ReleaseAsset,
+    tag: &str,
+    verysilent: bool,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let install_dir = exe
+        .parent()
+        .ok_or_else(|| "cannot resolve install directory".to_string())?;
+    let bytes = winhttp_get(
+        &asset.download_url,
+        "application/octet-stream",
+        UPDATE_MAX_EXE_BYTES,
+    )?;
+    let installer =
+        stage_installer_exe(&std::env::temp_dir(), tag, &bytes, asset.sha256.as_deref())?;
+
+    std::process::Command::new("cmd.exe")
+        .raw_arg(installer_handoff_raw_args(verysilent))
+        .env("ASTUR_UPD_INSTALLER", &installer)
+        .env("ASTUR_UPD_EXE", &exe)
+        .env("ASTUR_UPD_DIR", install_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&installer);
+            format!("failed to start installer hand-off: {e}")
+        })?;
+
+    rsb_close();
+    restore_all_windows();
+    std::process::exit(0);
+}
+
+/// Apply either a portable swap or an installer upgrade.
+unsafe fn apply_update_target(
+    target: UpdateTarget<'_>,
+    tag: &str,
+    verysilent: bool,
+) -> Result<(), String> {
+    match target {
+        UpdateTarget::Portable(asset) => install_portable_update(asset),
+        UpdateTarget::Installer(asset) => install_installer_update(asset, tag, verysilent),
+    }
+}
+
+/// Download `asset`, verify & swap the portable exe, spawn the replacement with
+/// `--wait-for-pid`, restore managed windows and exit.
+unsafe fn install_portable_update(asset: &ReleaseAsset) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let bytes = winhttp_get(
+        &asset.download_url,
+        "application/octet-stream",
+        UPDATE_MAX_EXE_BYTES,
+    )?;
+    stage_and_swap_exe(&exe, &bytes, asset.sha256.as_deref())?;
+    std::process::Command::new(&exe)
+        .arg("--wait-for-pid")
+        .arg(std::process::id().to_string())
+        .spawn()
+        .map_err(|e| format!("failed to start updated Astur: {e}"))?;
+    rsb_close();
+    restore_all_windows();
+    std::process::exit(0);
+}
+
+#[derive(Default)]
+struct UpdateSignal {
+    manual: bool,
+    config_changed: bool,
+}
+
+static UPDATE_WAKE: LazyLock<(Mutex<UpdateSignal>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(UpdateSignal::default()), Condvar::new()));
+
+fn trigger_update_check(manual: bool) {
+    let mut s = UPDATE_WAKE.0.lock().unwrap();
+    if manual {
+        s.manual = true;
+    } else {
+        s.config_changed = true;
+    }
+    UPDATE_WAKE.1.notify_one();
+}
+
+fn notify_update_config_changed() {
+    trigger_update_check(false);
+}
+
+/// Background updater: checks GitHub releases on startup (after a short delay)
+/// and every 24 h when `auto_update` is `notify` or `install`, or immediately
+/// when triggered via tray menu / IPC.
+fn update_worker() {
+    let mut last_checked: Option<Instant> = None;
+    let mut prompted_tag = String::new();
+    let mut first_wait = Some(UPDATE_STARTUP_DELAY);
+    loop {
+        let mode = UI_CFG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or_else(|| "off".to_string(), |c| c.auto_update.clone());
+        let wait_for = if mode == "off" {
+            std::time::Duration::from_secs(3600)
+        } else if let Some(delay) = first_wait.take() {
+            delay
+        } else {
+            match last_checked {
+                None => std::time::Duration::ZERO,
+                Some(t) => UPDATE_CHECK_INTERVAL.saturating_sub(t.elapsed()),
+            }
+        };
+
+        let manual = {
+            let guard = UPDATE_WAKE.0.lock().unwrap();
+            let (mut sig, _) = if wait_for.is_zero() {
+                (guard, false)
+            } else {
+                let (g, _) = UPDATE_WAKE
+                    .1
+                    .wait_timeout_while(guard, wait_for, |s| !s.manual && !s.config_changed)
+                    .unwrap();
+                (g, true)
+            };
+            let m = std::mem::take(&mut sig.manual);
+            let cfg_changed = std::mem::take(&mut sig.config_changed);
+            if cfg_changed && !m {
+                // Re-read updated mode/repo before deciding whether to check.
+                continue;
+            }
+            m
+        };
+
+        if !manual && mode == "off" {
+            continue;
+        }
+        if !manual && last_checked.is_some_and(|t| t.elapsed() < UPDATE_CHECK_INTERVAL) {
+            continue;
+        }
+
+        let (mode, repo) = {
+            let g = UI_CFG.lock().unwrap();
+            match g.as_ref() {
+                Some(c) => (c.auto_update.clone(), c.auto_update_repo.clone()),
+                None => ("off".to_string(), "Page011/Astur".to_string()),
+            }
+        };
+        last_checked = Some(Instant::now());
+        let current = env!("CARGO_PKG_VERSION");
+        match fetch_latest_release(&repo) {
+            Err(e) => {
+                log_error!("auto_update ({repo}): check failed: {e}");
+                if manual {
+                    unsafe {
+                        message_box(&format!(
+                            "Could not check for Astur updates from {repo}:\n\n{e}"
+                        ));
+                    }
+                }
+            }
+            Ok(rel) => {
+                if !config::is_newer_version(current, &rel.tag_name) {
+                    log_info!(
+                        "auto_update ({repo}): up to date (current {current}, latest {})",
+                        rel.tag_name
+                    );
+                    if manual {
+                        let msg = format!(
+                            "Astur {current} is up to date.\r\n\r\nLatest release on {repo}: {}",
+                            rel.tag_name
+                        );
+                        let wide: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = MessageBoxW(
+                                None,
+                                PCWSTR(wide.as_ptr()),
+                                w!("Astur updates"),
+                                MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                log_info!(
+                    "auto_update ({repo}): newer release available ({current} -> {})",
+                    rel.tag_name
+                );
+                let installer_build = std::env::current_exe()
+                    .ok()
+                    .is_some_and(|e| is_installer_build(&e));
+                let target = select_update_asset(&rel, installer_build);
+                if mode == "install" && !manual {
+                    if let Some(target) = target {
+                        match unsafe { apply_update_target(target, &rel.tag_name, true) } {
+                            Ok(()) => return,
+                            Err(e) => {
+                                log_error!("auto_update: automatic install failed: {e}");
+                            }
+                        }
+                    }
+                }
+                if !manual && prompted_tag == rel.tag_name {
+                    continue;
+                }
+                prompted_tag = rel.tag_name.clone();
+                let prompt = if target.is_some() {
+                    format!(
+                        "Astur {} is available (current: v{current}).\r\n\r\nDownload and install now?",
+                        rel.tag_name
+                    )
+                } else {
+                    format!(
+                        "Astur {} is available (current: v{current}).\r\n\r\nOpen the release page in your browser?",
+                        rel.tag_name
+                    )
+                };
+                let wide: Vec<u16> = prompt.encode_utf16().chain(std::iter::once(0)).collect();
+                let ans = unsafe {
+                    MessageBoxW(
+                        None,
+                        PCWSTR(wide.as_ptr()),
+                        w!("Astur update available"),
+                        windows::Win32::UI::WindowsAndMessaging::MB_YESNO
+                            | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+                    )
+                };
+                if ans == windows::Win32::UI::WindowsAndMessaging::IDYES {
+                    if let Some(target) = target {
+                        if let Err(e) = unsafe { apply_update_target(target, &rel.tag_name, false) }
+                        {
+                            log_error!("auto_update: install failed: {e}");
+                            unsafe {
+                                message_box(&format!(
+                                    "Update failed:\n\n{e}\n\nRelease page:\n{}",
+                                    rel.html_url
+                                ));
+                            }
+                        }
+                    } else if !rel.html_url.is_empty() {
+                        unsafe { launcher_launch(&rel.html_url) };
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// CLI `--check-update`: query GitHub releases once and print the result.
+unsafe fn run_check_update(cfg: &Config) -> i32 {
+    let current = env!("CARGO_PKG_VERSION");
+    match fetch_latest_release(&cfg.auto_update_repo) {
+        Ok(rel) => {
+            let newer = config::is_newer_version(current, &rel.tag_name);
+            let mut out = format!(
+                "Current: v{current}\nLatest:  {} ({})\nStatus:  {}\n",
+                rel.tag_name,
+                cfg.auto_update_repo,
+                if newer {
+                    "update available"
+                } else {
+                    "up to date"
+                }
+            );
+            if !rel.html_url.is_empty() {
+                out.push_str(&format!("URL:     {}\n", rel.html_url));
+            }
+            if let Some(asset) = &rel.portable_asset {
+                out.push_str(&format!(
+                    "Portable:  {} ({})\n",
+                    asset.name, asset.download_url
+                ));
+            }
+            if let Some(asset) = &rel.installer_asset {
+                out.push_str(&format!(
+                    "Installer: {} ({})\n",
+                    asset.name, asset.download_url
+                ));
+            }
+            console_write(&out);
+            0
+        }
+        Err(e) => {
+            console_write(&format!(
+                "Update check failed ({}): {e}\n",
+                cfg.auto_update_repo
+            ));
+            1
+        }
+    }
 }
 
 // =========================================================================
@@ -25801,6 +26979,7 @@ Usage: astur.exe [option]
   --check              print a diagnostics report (version, DPI awareness,
                        monitors + their DPI, config paths, log path) and
                        save it next to the config
+  --check-update       check GitHub releases for a newer version and exit
   --version            print the version
   --help               print this
   --wait-for-pid <pid> wait for that process to exit, then run (used by the
@@ -25815,6 +26994,7 @@ Log:    astur.log in the same folder (set log_level in astur.conf)
 enum CliAction {
     Run,
     Check,
+    CheckUpdate,
     Version,
     Help,
     WaitForPid(u32),
@@ -25824,6 +27004,7 @@ fn parse_args() -> CliAction {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("--check" | "-check" | "/check") => CliAction::Check,
+        Some("--check-update" | "-check-update") => CliAction::CheckUpdate,
         Some("--version" | "-V") => CliAction::Version,
         Some("--help" | "-h" | "-?" | "/?") => CliAction::Help,
         Some("--wait-for-pid") => match args.next().and_then(|v| v.parse().ok()) {
@@ -26341,6 +27522,11 @@ fn main() {
                 LOG_LEVEL.store(log_level_from_str(&cfg.log_level), Ordering::Relaxed);
                 std::process::exit(run_check());
             }
+            CliAction::CheckUpdate => {
+                attach_parent_console();
+                let cfg = load_config().unwrap_or_else(|_| config::default_config());
+                std::process::exit(run_check_update(&cfg));
+            }
             CliAction::Version => {
                 attach_parent_console();
                 console_write(&format!("Astur {}\n", env!("CARGO_PKG_VERSION")));
@@ -26364,6 +27550,9 @@ fn main() {
             );
             std::process::exit(0);
         }
+
+        // Clean up any leftover `.exe.old` from a previous self-update.
+        cleanup_old_update_exe();
 
         // 1ms timer resolution so the animation worker's frame sleeps are precise
         // (the default ~15.6ms granularity is the main cause of choppy motion).
@@ -26408,6 +27597,7 @@ fn main() {
             None => {}
         }
         log_startup_environment(dpi_aware.is_ok());
+        sync_auto_launch(cfg.auto_launch);
         if cfg.persist_state {
             load_launcher_mru();
         }
@@ -26579,9 +27769,9 @@ fn main() {
             );
         }
 
-        // System tray icon — the control surface for Astur Full (no console in
-        // release): left/double-click opens Settings, right-click menu = Settings/Quit.
-        let tray = setup_tray(hinst);
+        // System tray icon — hidden when `tray_icon = false` so Astur runs as a
+        // quiet background service; hidden window stays for live hot-reload.
+        let tray = setup_tray(hinst, cfg.tray_icon);
 
         // Focus-follows-mouse poll loop (no-op unless enabled in config).
         spawn_named("focus-follow", focus_follow_worker);
@@ -26644,6 +27834,8 @@ fn main() {
         spawn_named("yasb", yasb::worker);
         // RSB, the bar, while status_bar = rsb.
         spawn_named("rsb", rsb_worker);
+        // Optional GitHub release auto-update checker.
+        spawn_named("updater", update_worker);
         // Crash rescue: un-hide anything a previous (killed) instance left hidden
         // BEFORE the manager adopts windows. The shows are posted, so a window
         // whose show lands after the startup scan is adopted by its SHOW event.
@@ -28491,6 +29683,9 @@ mod tests {
             focused_mon: 0,
             primary: 0,
             tiling: true,
+            manual_paused: false,
+            auto_paused: false,
+            tiling_before_pause: true,
             cfg: Config::defaults(),
             pending_launch_mon: 0,
             natural: HashMap::new(),
@@ -31199,6 +32394,16 @@ mod tests {
         if vk == 0x20 && !shift && c.launcher_enabled {
             return Some("Launcher".into());
         }
+        if !c.pause_hotkey.trim().is_empty() {
+            if let Some((pm, pvk)) = config::parse_chord(&c.pause_hotkey, c.main_key) {
+                let mods = config::MOD_ALT
+                    | if shift { config::MOD_SHIFT } else { 0 }
+                    | if ctrl { config::MOD_CTRL } else { 0 };
+                if pm == mods && pvk == vk {
+                    return Some(cmd_sig(&Cmd::TogglePause));
+                }
+            }
+        }
         // compile_extra_hotkeys, then resolve_hotkey's find.
         for (index, def) in c.extra_hotkeys.iter().enumerate() {
             if def.action == "scratchpad" && !c.scratchpad_enabled {
@@ -32161,5 +33366,207 @@ mod tests {
         assert_eq!(placement_show_cmd(false, false, true), na);
         assert_eq!(placement_show_cmd(true, true, true), min);
         assert_eq!(placement_show_cmd(true, false, true), na);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn github_release_parser_and_host_allowlist() {
+        assert!(allowed_download_host("https://github.com/Page011/Astur"));
+        assert!(allowed_download_host(
+            "https://api.github.com/repos/Page011/Astur/releases/latest"
+        ));
+        assert!(allowed_download_host(
+            "https://objects.githubusercontent.com/abc"
+        ));
+        assert!(!allowed_download_host("http://github.com/Page011/Astur"));
+        assert!(!allowed_download_host("https://evil.example.com/astur.exe"));
+        assert!(!allowed_download_host(
+            "https://github.com.evil.com/astur.exe"
+        ));
+
+        let sample = r#"{
+            "tag_name": "v3.1.0",
+            "html_url": "https://github.com/Page011/Astur/releases/tag/v3.1.0",
+            "assets": [
+                {
+                    "name": "Astur-Setup-3.1.0.exe",
+                    "browser_download_url": "https://github.com/Page011/Astur/releases/download/v3.1.0/Astur-Setup-3.1.0.exe",
+                    "digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                },
+                {
+                    "name": "astur-windows-x64.exe",
+                    "browser_download_url": "https://github.com/Page011/Astur/releases/download/v3.1.0/astur-windows-x64.exe",
+                    "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                }
+            ]
+        }"#;
+        let rel = parse_github_release(sample).expect("valid release JSON");
+        assert_eq!(rel.tag_name, "v3.1.0");
+        let asset = rel.portable_asset.as_ref().expect("portable exe asset");
+        assert_eq!(asset.name, "astur-windows-x64.exe");
+        assert_eq!(
+            asset.sha256.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        let setup = rel.installer_asset.as_ref().expect("installer exe asset");
+        assert_eq!(setup.name, "Astur-Setup-3.1.0.exe");
+        assert_eq!(
+            setup.sha256.as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(
+            select_update_asset(&rel, false),
+            Some(UpdateTarget::Portable(asset))
+        );
+        assert_eq!(
+            select_update_asset(&rel, true),
+            Some(UpdateTarget::Installer(setup))
+        );
+    }
+
+    #[test]
+    fn stage_installer_verifies_pe_sha256_and_sanitizes_tag() {
+        let dir =
+            std::env::temp_dir().join(format!("astur-installer-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(stage_installer_exe(&dir, "v3.1.0", &[0u8; 80], None).is_err());
+
+        let mut bytes = vec![b'M', b'Z'];
+        bytes.extend_from_slice(&[7u8; 80]);
+        let digest = sha256_hex(&bytes);
+        assert!(stage_installer_exe(&dir, "v3.1.0", &bytes, Some(&"0".repeat(64))).is_err());
+
+        let path = stage_installer_exe(&dir, "../v3.1.0?bad", &bytes, Some(&digest)).unwrap();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("Astur-Setup-v3.1.0bad.exe")
+        );
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installer_handoff_runs_installer_relaunches_exe_and_cleans_up() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = std::env::temp_dir().join(format!("astur handoff test {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let installer = dir.join("Astur-Setup-3.1.0.cmd");
+        let exe = dir.join("Astur.cmd");
+        let log_file = dir.join("handoff.log");
+        let done_file = dir.join("relaunched.txt");
+
+        std::fs::write(
+            &installer,
+            format!(
+                "@echo off\r\necho INSTALLER %* > \"{}\"\r\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &exe,
+            format!(
+                "@echo off\r\necho RELAUNCHED > \"{}\"\r\n",
+                done_file.display()
+            ),
+        )
+        .unwrap();
+
+        let status = std::process::Command::new("cmd.exe")
+            .raw_arg(installer_handoff_raw_args(false))
+            .env("ASTUR_UPD_INSTALLER", &installer)
+            .env("ASTUR_UPD_EXE", &exe)
+            .env("ASTUR_UPD_DIR", &dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // `start` launches `exe` detached; wait briefly for its marker file.
+        for _ in 0..30 {
+            if done_file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert!(log.contains("/SILENT"), "missing /SILENT in {log}");
+        assert!(
+            log.contains("/CLOSEAPPLICATIONS"),
+            "missing /CLOSEAPPLICATIONS in {log}"
+        );
+        assert!(log.contains("/NORESTART"), "missing /NORESTART in {log}");
+        assert!(
+            log.contains(&format!("/DIR=\"{}\"", dir.display())),
+            "missing /DIR in {log}"
+        );
+        assert!(done_file.exists(), "target exe was not relaunched");
+        assert!(!installer.exists(), "staged installer was not deleted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_and_swap_verifies_pe_and_sha256_and_swaps_cleanly() {
+        let dir = std::env::temp_dir().join(format!("astur-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("astur-windows-x64.exe");
+        let mut old_bytes = vec![b'M', b'Z'];
+        old_bytes.extend_from_slice(&[1u8; 80]);
+        std::fs::write(&exe, &old_bytes).unwrap();
+
+        // Reject non-PE bytes.
+        assert!(stage_and_swap_exe(&exe, &[0u8; 100], None).is_err());
+
+        // Reject wrong SHA-256 without touching the current exe.
+        let mut new_bytes = vec![b'M', b'Z'];
+        new_bytes.extend_from_slice(&[2u8; 80]);
+        assert!(stage_and_swap_exe(&exe, &new_bytes, Some(&"0".repeat(64))).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), old_bytes);
+
+        // Matching SHA-256 succeeds and moves old aside.
+        let digest = sha256_hex(&new_bytes);
+        stage_and_swap_exe(&exe, &new_bytes, Some(&digest)).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), new_bytes);
+        assert_eq!(
+            std::fs::read(exe.with_extension("exe.old")).unwrap(),
+            old_bytes
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_launch_command_quotes_exe_path() {
+        assert_eq!(
+            auto_launch_command(std::path::Path::new(
+                r"C:\tools\astur\astur-windows-x64.exe"
+            )),
+            r#""C:\tools\astur\astur-windows-x64.exe""#
+        );
     }
 }
