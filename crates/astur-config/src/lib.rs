@@ -81,6 +81,7 @@ pub struct Config {
     pub workspace_slide: bool,     // back-compat: false forces workspace_anim = off
     pub workspace_anim: String,    // workspace-switch style: off | slide | fade
     pub window_anim: String,       // window move/open/close/resize: off | glide
+    pub follow_window_on_move: bool,
     pub popup_font_name: String,
     pub popup_font_size: i32,
     pub popup_font_weight: i32,
@@ -1218,6 +1219,7 @@ impl Config {
     pub fn defaults() -> Self {
         Config {
             per_monitor: false,
+            follow_window_on_move: true,
             start_tiled: true,
             outer_gap: 8,
             outer_gap_extra: [0; 4],
@@ -1648,6 +1650,9 @@ const DEFAULT_CONFIG: &str = "\
 # values: shared | per_monitor
 workspace_mode = shared
 
+# Set false to send windows without switching workspace or monitor.
+follow_window_on_move = true
+
 # Number of workspaces.  int 1 - 20
 #   shared mode      = TOTAL across all monitors (distributed from the main
 #                      monitor outward).
@@ -2061,6 +2066,8 @@ async_window_pos = true
 # Escape literal field separators with a leading backslash.
 # Next / previous workspace on the focused monitor: workspace_next and
 # workspace_prev, e.g. MOD+CTRL+RIGHT|workspace_next| ;; MOD+CTRL+LEFT|workspace_prev|
+# Actions include focus_left, focus_down, focus_up, focus_right, minimize,
+# restore_last, toggle_maximize and toggle_pin (floating windows only).
 extra_hotkeys = ALT+GRAVE|scratchpad|
 
 # ============================================================================
@@ -2096,7 +2103,7 @@ main_key = lalt
 #   Alt+Enter            launch terminal
 #   Alt+Shift+Enter      launch browser
 #   Alt+<workspace_key>  switch to that workspace (see workspace_keys above)
-#   Alt+Shift+<ws key>   move focused window to that workspace (and follow it)
+#   Alt+Shift+<ws key>   send window there (see follow_window_on_move)
 #   Alt+Tab              normal task switcher (still works)
 #   RIGHT ALT            normal Alt behaviour (with main_key = lalt)
 #
@@ -3144,6 +3151,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
         match k {
             // ---- window manager (astur.conf) ----
             "workspace_mode" => c.per_monitor = v.eq_ignore_ascii_case("per_monitor"),
+            "follow_window_on_move" => c.follow_window_on_move = parse_bool(v),
             "start_tiled" => c.start_tiled = parse_bool(v),
             "outer_gap" => {
                 // outer_gap stays the uniform reading (the smallest edge);
@@ -3909,6 +3917,7 @@ impl ReloadGroups {
 pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     let Config {
         per_monitor,
+        follow_window_on_move,
         start_tiled,
         outer_gap,
         outer_gap_extra,
@@ -4159,7 +4168,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(launcher: launcher_enabled, launcher_source_apps, launcher_entries, launcher_icon_size);
     // Read where used: hooks and hotkeys (apply_hook_config), popups and the
     // launcher (UI_CFG / apply_theme), manager commands (mgr.cfg), workers.
-    diff!(live: start_tiled, workspace_keys, terminal, browser, cursor_follows_focus);
+    diff!(live: follow_window_on_move, start_tiled, workspace_keys, terminal, browser, cursor_follows_focus);
     diff!(live: focus_follows_mouse, theme, acrylic);
     diff!(live: popup_font_name, popup_font_size, popup_font_weight, popup_radius);
     diff!(live: popup_border_width, popup_opacity, popup_bg, popup_fg, popup_muted);
@@ -5730,6 +5739,51 @@ outer_gap = 4
             .iter()
             .map(|b| ((b.mods, b.vk), (b.action, b.arg)))
             .collect()
+    }
+
+    #[test]
+    fn hyprland_shortcuts_override_builtins_and_keep_pause_available() {
+        let mut c = Config::defaults();
+        assert!(c.follow_window_on_move);
+        parse_into(&mut c, "follow_window_on_move = false");
+        assert!(reload_groups(&Config::defaults(), &c).live);
+        parse_into(
+            &mut c,
+            include_str!("../../../integrations/hyprland/astur.conf"),
+        );
+        assert!(c.per_monitor && !c.follow_window_on_move);
+        assert_eq!(c.workspaces, 5);
+        let keys = keymap(&c);
+        let lookup = |s: &str| keys[&parse_chord(s, c.main_key).unwrap()];
+        for (key, action) in [
+            ("ALT+Q", Action::CloseWindow),
+            ("ALT+-", Action::ShrinkMaster),
+            ("ALT+=", Action::GrowMaster),
+            ("ALT+CTRL+SHIFT+P", Action::TogglePause),
+        ] {
+            assert_eq!(lookup(key).0, action);
+        }
+        assert_eq!(lookup("ALT+SHIFT+5"), (Action::MoveToWorkspace, 4));
+        for (key, expected) in [
+            ("H", "focus_left"),
+            ("J", "focus_down"),
+            ("K", "focus_up"),
+            ("L", "focus_right"),
+            ("[", "focus_prev"),
+            ("]", "focus_next"),
+            ("T", "toggle_float"),
+            ("ENTER", "promote_master"),
+            ("M", "restore_last"),
+            ("F", "toggle_maximize"),
+            ("P", "toggle_pin"),
+        ] {
+            let (action, i) = lookup(&format!("ALT+SHIFT+{key}"));
+            assert_eq!(action, Action::Extra);
+            assert_eq!(c.extra_hotkeys[i as usize].action, expected);
+        }
+        let (action, i) = lookup("ALT+M");
+        assert_eq!(action, Action::Extra);
+        assert_eq!(c.extra_hotkeys[i as usize].action, "minimize");
     }
 
     #[test]

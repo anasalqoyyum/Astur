@@ -145,11 +145,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOTOWNER, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
     LLKHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, SW_SHOWNA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 // --- tiling additions -----------------------------------------------------
@@ -2746,6 +2746,7 @@ enum Cmd {
     SetPaused(bool),
     CheckAutoPause,
     ToggleFloat,
+    TogglePin,
     CloseFocused,
     /// This window was minimized or restored: re-tile its own monitor, if it
     /// is tiled there (`retile_for_target`, resolved when processed).
@@ -2850,6 +2851,7 @@ impl Cmd {
             Cmd::SetPaused(_) => "SetPaused",
             Cmd::CheckAutoPause => "CheckAutoPause",
             Cmd::ToggleFloat => "ToggleFloat",
+            Cmd::TogglePin => "TogglePin",
             Cmd::CloseFocused => "CloseFocused",
             Cmd::RetileFor(_) => "RetileFor",
             Cmd::RefreshMonitors => "RefreshMonitors",
@@ -4251,6 +4253,9 @@ struct Workspace {
     // A runtime layout switch (Cmd::SetLayout, #28); None = what the config
     // gives (Manager::layout). A reload clears it, a display change keeps it.
     layout: Option<&'static str>,
+    // Most-recently-minimized order on this workspace (newest at the back).
+    // `restore_last` pops the newest entry that is still iconic. Not persisted.
+    minimized: Vec<isize>,
 }
 
 impl Workspace {
@@ -4262,6 +4267,7 @@ impl Workspace {
             splits: Vec::new(),
             strip: Strip::default(),
             layout: None,
+            minimized: Vec::new(),
         }
     }
 
@@ -5111,6 +5117,11 @@ struct Manager {
     /// back when the same window is adopted again (Cmd::Add), pruned on
     /// destroy (Cmd::Remove), so it holds only hidden windows. Not persisted.
     hidden_width: HashMap<isize, f32>,
+    /// Floating windows pinned to stay visible across workspace switches on
+    /// their monitor. Subset of tracked floating windows on each monitor's
+    /// active workspace; pruned on unpin, unfloat, untrack, or off-active
+    /// move. Not persisted.
+    pinned: std::collections::HashSet<isize>,
 }
 
 impl Manager {
@@ -5327,7 +5338,9 @@ impl Manager {
         };
         ws.windows.retain(|&x| x != h);
         ws.floating.retain(|&x| x != h);
+        ws.minimized.retain(|&x| x != h);
         ws.strip.forget(h);
+        self.pinned.remove(&h);
         if ws.focused == h {
             ws.focused = 0; // gone, so focus_target picks a window that is left
             ws.focused = next.unwrap_or_else(|| focus_target(ws));
@@ -5355,10 +5368,173 @@ impl Manager {
         {
             return false;
         }
+        let was_pinned = self.pinned.contains(&h);
         let Some((_, _, was_floating)) = self.detach_window(h) else {
             return false;
         };
         self.insert_window(h, to_mi, to_wi, at, was_floating);
+        // Keep pin only when landing on an active workspace (e.g. cross-monitor
+        // drag or move onto another monitor's active workspace); sending to an
+        // inactive workspace unpins so a hidden window never stays pinned.
+        if was_pinned && was_floating && self.monitors[to_mi].active == to_wi {
+            self.pinned.insert(h);
+        }
+        true
+    }
+
+    fn is_pinned(&self, h: isize) -> bool {
+        self.pinned.contains(&h)
+    }
+
+    fn unpin(&mut self, h: isize) -> bool {
+        self.pinned.remove(&h)
+    }
+
+    /// Flip `h`'s floating flag on `(mi, wi)`. Returns `true` if `h` is now
+    /// floating, `false` if unfloated (which also clears any pin on `h`).
+    fn flip_floating(&mut self, mi: usize, wi: usize, h: isize) -> bool {
+        let ws = &mut self.monitors[mi].workspaces[wi];
+        if let Some(p) = ws.floating.iter().position(|&x| x == h) {
+            ws.floating.remove(p);
+            self.pinned.remove(&h);
+            false
+        } else {
+            ws.floating.push(h);
+            true
+        }
+    }
+
+    /// Whether `h` on `(mi, wi)` is a pinned floating window that must stay
+    /// visible across workspace switches on monitor `mi`.
+    fn stays_visible_on_switch(&self, mi: usize, wi: usize, h: isize) -> bool {
+        self.pinned.contains(&h)
+            && !scratch_hidden(h)
+            && self
+                .monitors
+                .get(mi)
+                .and_then(|m| m.workspaces.get(wi))
+                .is_some_and(|ws| ws.floating.contains(&h))
+    }
+
+    /// Toggle pin on the focused window. Floating windows only: returns
+    /// Some(true) when pinned, Some(false) when unpinned, None when there is
+    /// no focused window or it is not floating.
+    fn toggle_pin(&mut self) -> Option<bool> {
+        let (mi, a, h) = self.focused();
+        if h == 0 {
+            return None;
+        }
+        if self.pinned.remove(&h) {
+            return Some(false);
+        }
+        let floating = self
+            .monitors
+            .get(mi)
+            .and_then(|m| m.workspaces.get(a))
+            .is_some_and(|ws| ws.floating.contains(&h));
+        if !floating || scratch_hidden(h) {
+            return None;
+        }
+        self.pinned.insert(h);
+        Some(true)
+    }
+
+    /// Carry pinned floating windows from `(mi, old)` to `(mi, new)` during a
+    /// workspace switch so they stay owned by the active workspace on `mi`.
+    /// Repairs `old.focused` if needed; preserves `new`'s own focus when it
+    /// has one, otherwise carries a focused pinned window into an empty `new`.
+    fn carry_pinned_on_switch(&mut self, mi: usize, old: usize, new: usize) -> Vec<isize> {
+        if old == new || self.pinned.is_empty() {
+            return Vec::new();
+        }
+        let Some(mon) = self.monitors.get_mut(mi) else {
+            return Vec::new();
+        };
+        if old >= mon.workspaces.len() || new >= mon.workspaces.len() {
+            return Vec::new();
+        }
+        let mut moved = Vec::new();
+        for &h in &mon.workspaces[old].windows {
+            if self.pinned.contains(&h) {
+                if mon.workspaces[old].floating.contains(&h) && !scratch_hidden(h) {
+                    moved.push(h);
+                } else {
+                    self.pinned.remove(&h);
+                }
+            }
+        }
+        if moved.is_empty() {
+            return moved;
+        }
+        let old_ws = &mut mon.workspaces[old];
+        let carried_focus = moved.contains(&old_ws.focused).then_some(old_ws.focused);
+        old_ws.windows.retain(|h| !moved.contains(h));
+        old_ws.floating.retain(|h| !moved.contains(h));
+        old_ws.minimized.retain(|h| !moved.contains(h));
+        for &h in &moved {
+            old_ws.strip.forget(h);
+        }
+        if carried_focus.is_some() {
+            old_ws.focused = 0;
+            old_ws.focused = focus_target(old_ws);
+        }
+        let new_ws = &mut mon.workspaces[new];
+        let new_has_focus = focus_target(new_ws) != 0;
+        for &h in &moved {
+            if !new_ws.windows.contains(&h) {
+                new_ws.windows.push(h);
+            }
+            if !new_ws.floating.contains(&h) {
+                new_ws.floating.push(h);
+            }
+        }
+        if !new_has_focus {
+            if let Some(f) = carried_focus {
+                new_ws.focused = f;
+            }
+        }
+        moved
+    }
+
+    /// Reconcile `pinned` after a display or workspace-count rebuild: drop
+    /// handles that are untracked, non-floating, or scratchpad-hidden, and
+    /// move any surviving pinned floating window onto its monitor's active
+    /// workspace so it stays visible.
+    fn reconcile_pinned(&mut self) {
+        let handles: Vec<isize> = self.pinned.iter().copied().collect();
+        for h in handles {
+            let Some((mi, wi)) = self.locate(h) else {
+                self.pinned.remove(&h);
+                continue;
+            };
+            let active = self.monitors[mi].active;
+            let floating = self.monitors[mi].workspaces[wi].floating.contains(&h);
+            if !floating || scratch_hidden(h) {
+                self.pinned.remove(&h);
+                continue;
+            }
+            if wi != active {
+                let previous = self.monitors[mi].workspaces[active].focused;
+                if self.move_window(h, mi, active, None) && previous != 0 {
+                    self.monitors[mi].workspaces[active].focused = previous;
+                }
+            }
+        }
+    }
+
+    fn send_to_workspace(&mut self, h: isize, mi: usize, wi: usize) -> bool {
+        let previous = self.monitors[mi].workspaces[wi].focused;
+        if !self.move_window(h, mi, wi, None) {
+            return false;
+        }
+        // A second monitor can already be showing the destination.
+        if !self.cfg.follow_window_on_move && self.monitors[mi].active == wi && previous != 0 {
+            self.monitors[mi].workspaces[wi].focused = previous;
+            if config::is_strip(self.layout(mi, wi)) {
+                // Both indices were validated by MoveToWs and membership is up to date.
+                unsafe { ensure_visible(self, mi, wi) };
+            }
+        }
         true
     }
 
@@ -6166,6 +6342,7 @@ fn distribute_workspaces(
             let extra = m.workspaces.pop().unwrap();
             m.workspaces[0].windows.extend(extra.windows);
             m.workspaces[0].floating.extend(extra.floating);
+            m.workspaces[0].minimized.extend(extra.minimized);
             // Carry the focus too when workspace 0 has none, or the folded
             // windows arrive with focus pointing at whatever happened to be
             // first (review B-14). `splits` is deliberately NOT carried: those
@@ -8458,7 +8635,7 @@ unsafe fn place_active_instant(mgr: &Manager, mi: usize) {
     SUPPRESS.store(false, Ordering::Relaxed);
 }
 
-/// Must Cmd::MoveToWs retile the source workspace itself? Only when the
+/// When following a move, must we retile the source immediately? Only when the
 /// destination is on another monitor: then the source stays on screen. On the
 /// same monitor the follow-switch hides it, and `place_hidden_workspace` lays
 /// it out afterwards, unseen.
@@ -12490,14 +12667,22 @@ unsafe fn switch_plain(mgr: &mut Manager, mi: usize, old: usize, n: usize) {
         let ws = &mgr.monitors[mi].workspaces[old].windows;
         let fg = GetForegroundWindow().0 as isize;
         for h in hide_order(ws, fg) {
+            if mgr.stays_visible_on_switch(mi, old, h) {
+                continue;
+            }
             mark_hidden_by_us(h);
             let _ = ShowWindow(hwnd_from(h), SW_HIDE);
         }
     }
+    let carried = mgr.carry_pinned_on_switch(mi, old, n);
     mgr.monitors[mi].active = n;
     {
         let ws = &mgr.monitors[mi].workspaces[n].windows;
         for &h in ws.iter() {
+            if carried.contains(&h) {
+                unmark_hidden_by_us(h);
+                continue;
+            }
             if scratch_hidden(h) {
                 mark_hidden_by_us(h);
                 continue;
@@ -12569,7 +12754,7 @@ unsafe fn ws_window_rects(mgr: &Manager, mi: usize, wsi: usize, origin: RECT) ->
     mgr.monitors[mi].workspaces[wsi]
         .windows
         .iter()
-        .filter(|&&hwin| !scratch_hidden(hwin))
+        .filter(|&&hwin| !scratch_hidden(hwin) && !mgr.stays_visible_on_switch(mi, wsi, hwin))
         .filter_map(|&hwin| {
             let mut r = RECT::default();
             GetWindowRect(hwnd_from(hwin), &mut r).ok()?;
@@ -12628,7 +12813,10 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     // pending by a handshake timeout would otherwise play later over this
     // switch.
     if want_slide
-        && mgr.monitors[mi].workspaces[old].windows.is_empty()
+        && mgr.monitors[mi].workspaces[old]
+            .windows
+            .iter()
+            .all(|&h| mgr.stays_visible_on_switch(mi, old, h))
         && mgr.monitors[mi].workspaces[n].windows.is_empty()
     {
         want_slide = false;
@@ -12814,10 +13002,41 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
         let wa = mgr.monitors[mi].work_area;
         let _ = SetCursorPos((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
     }
+    raise_pinned_windows(mgr, mi, n, f);
     // Hold focus-follows-mouse off for a beat: the cursor may still be sitting
     // over a window on another monitor, and the fast hover poll would otherwise
     // yank focus straight back off the workspace we just switched to.
     bump_follow_settle();
+}
+
+/// Keep non-topmost pinned floating windows visible above a newly-focused
+/// tiled window after a workspace switch, without stealing focus or setting
+/// WS_EX_TOPMOST.
+unsafe fn raise_pinned_windows(mgr: &Manager, mi: usize, wi: usize, focused: isize) {
+    if mgr.pinned.is_empty() || EXITING.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(ws) = mgr.monitors.get(mi).and_then(|m| m.workspaces.get(wi)) else {
+        return;
+    };
+    let flags = foreign_swp_flags(
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+        ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+    );
+    for &h in &ws.windows {
+        if h == focused || !mgr.is_pinned(h) || !ws.floating.contains(&h) {
+            continue;
+        }
+        let hwnd = hwnd_from(h);
+        if !IsWindow(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+            || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
+        {
+            continue;
+        }
+        let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+    }
 }
 
 /// Re-enumerate monitors after a display change. Preserves each surviving
@@ -12951,6 +13170,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
             }
         }
     }
+    mgr.reconcile_pinned();
     normalize_visibility(mgr);
     log_monitors(mgr);
     // New view widths, and new full rects: the retile re-parks against the
@@ -13141,6 +13361,7 @@ unsafe fn toggle_scratchpad(mgr: &mut Manager) {
     // Visible means hide, even with SCRATCHPAD_HIDDEN still set: an app that
     // showed itself took two presses to hide before (#22).
     if IsWindowVisible(hwnd_from(h)).as_bool() {
+        mgr.unpin(h);
         SCRATCHPAD_HIDDEN.store(true, Ordering::Relaxed);
         mark_hidden_by_us(h);
         SUPPRESS.store(true, Ordering::Relaxed);
@@ -13273,11 +13494,257 @@ unsafe fn process_extra(mgr: &mut Manager, index: usize) {
     run_action(mgr, &action, &argument);
 }
 
+fn note_minimized(history: &mut Vec<isize>, h: isize) {
+    if h == 0 {
+        return;
+    }
+    history.retain(|&x| x != h);
+    history.push(h);
+}
+
+fn note_minimized_if_absent(history: &mut Vec<isize>, h: isize) {
+    if h != 0 && !history.contains(&h) {
+        history.push(h);
+    }
+}
+
+fn forget_minimized(history: &mut Vec<isize>, h: isize) {
+    history.retain(|&x| x != h);
+}
+
+/// Pop the newest entry in `history` that belongs to `ws_windows` and still
+/// satisfies `is_minimized`, pruning stale entries encountered along the way.
+/// Falls back to any live minimized window in `ws_windows` not tracked in
+/// `history`.
+fn take_last_minimized(
+    history: &mut Vec<isize>,
+    ws_windows: &[isize],
+    mut is_minimized: impl FnMut(isize) -> bool,
+) -> Option<isize> {
+    while let Some(h) = history.pop() {
+        if ws_windows.contains(&h) && is_minimized(h) {
+            return Some(h);
+        }
+    }
+    ws_windows.iter().rev().copied().find(|&h| is_minimized(h))
+}
+
+unsafe fn native_minimize(hwnd: HWND) -> bool {
+    if IsHungAppWindow(hwnd).as_bool() {
+        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+        true
+    } else {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        IsIconic(hwnd).as_bool()
+    }
+}
+
+unsafe fn native_restore(hwnd: HWND) -> bool {
+    if IsHungAppWindow(hwnd).as_bool() {
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        false
+    } else {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        true
+    }
+}
+
+unsafe fn native_maximize(hwnd: HWND) {
+    if IsHungAppWindow(hwnd).as_bool() {
+        let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+    }
+}
+
+unsafe fn focus_and_settle(mgr: &Manager, h: isize) {
+    focus_window(h);
+    if mgr.cfg.cursor_follows_focus {
+        center_cursor_on(mgr, h);
+    }
+    bump_follow_settle();
+}
+
+unsafe fn minimize_focused(mgr: &mut Manager) {
+    minimize_focused_with(
+        mgr,
+        |hwnd| native_minimize(hwnd),
+        |m, h| focus_and_settle(m, h),
+    );
+}
+
+unsafe fn minimize_focused_with(
+    mgr: &mut Manager,
+    mut do_minimize: impl FnMut(HWND) -> bool,
+    mut on_focus: impl FnMut(&Manager, isize),
+) {
+    let (mi, wi, h) = mgr.focused();
+    if h == 0 {
+        return;
+    }
+    let hwnd = hwnd_from(h);
+    if !IsWindow(hwnd).as_bool() || unfocusable(h) {
+        return;
+    }
+    let was_floating = mgr.monitors[mi].workspaces[wi].floating.contains(&h);
+    let next_strip = if config::is_strip(mgr.layout(mi, wi)) && !was_floating {
+        let ws = &mgr.monitors[mi].workspaces[wi];
+        let tiled = tiled_windows(ws);
+        ws.focus_after_removal(&tiled, h)
+    } else {
+        None
+    };
+    if !do_minimize(hwnd) {
+        return;
+    }
+    warm_forget(h);
+    note_minimized(&mut mgr.monitors[mi].workspaces[wi].minimized, h);
+    if remove_fullscreen_window(h) {
+        request_bar_mode_refresh();
+    }
+    let next = {
+        let ws = &mut mgr.monitors[mi].workspaces[wi];
+        if ws.focused == h {
+            ws.focused = 0;
+            let next = next_strip
+                .filter(|&w| w != h && !unfocusable(w))
+                .or_else(|| {
+                    ws.windows
+                        .iter()
+                        .copied()
+                        .find(|&w| w != h && !unfocusable(w))
+                })
+                .unwrap_or(0);
+            ws.focused = next;
+            next
+        } else {
+            ws.focused
+        }
+    };
+    if mgr.tiling && !was_floating {
+        ensure_visible(mgr, mi, wi);
+        retile_monitor(mgr, mi);
+    } else if next != 0 {
+        strip_reveal(mgr, next);
+    }
+    if next != 0 {
+        on_focus(mgr, next);
+    }
+}
+
+unsafe fn restore_last_minimized(mgr: &mut Manager) {
+    restore_last_minimized_with(
+        mgr,
+        |hwnd| native_restore(hwnd),
+        |m, h| focus_and_settle(m, h),
+    );
+}
+
+unsafe fn restore_last_minimized_with(
+    mgr: &mut Manager,
+    mut do_restore: impl FnMut(HWND) -> bool,
+    mut on_focus: impl FnMut(&Manager, isize),
+) {
+    if mgr.monitors.is_empty() {
+        return;
+    }
+    let mi = mgr.focused_mon.min(mgr.monitors.len().saturating_sub(1));
+    let wi = mgr.monitors[mi].active;
+    let Some(h) = ({
+        let ws = &mut mgr.monitors[mi].workspaces[wi];
+        take_last_minimized(&mut ws.minimized, &ws.windows, |w| {
+            let hwnd = hwnd_from(w);
+            !scratch_hidden(w) && IsWindow(hwnd).as_bool() && IsIconic(hwnd).as_bool()
+        })
+    }) else {
+        return;
+    };
+    let hwnd = hwnd_from(h);
+    let settled = do_restore(hwnd);
+    let floating = mgr.monitors[mi].workspaces[wi].floating.contains(&h);
+    mgr.monitors[mi].workspaces[wi].focused = h;
+    slot_forget(h);
+    if settled {
+        if mgr.tiling && !floating {
+            ensure_visible(mgr, mi, wi);
+            retile_monitor(mgr, mi);
+        } else {
+            unpark_tracked(h);
+        }
+        if refresh_fullscreen_window(hwnd) {
+            request_bar_mode_refresh();
+        }
+    }
+    touch_window_mru(h);
+    on_focus(mgr, h);
+}
+
+unsafe fn toggle_maximize_focused(mgr: &mut Manager) {
+    toggle_maximize_focused_with(
+        mgr,
+        |hwnd| native_maximize(hwnd),
+        |hwnd| native_restore(hwnd),
+    );
+}
+
+unsafe fn toggle_maximize_focused_with(
+    mgr: &mut Manager,
+    mut do_maximize: impl FnMut(HWND),
+    mut do_restore: impl FnMut(HWND) -> bool,
+) {
+    let (mi, wi, h) = mgr.focused();
+    if h == 0 {
+        return;
+    }
+    let hwnd = hwnd_from(h);
+    if !IsWindow(hwnd).as_bool() || unfocusable(h) {
+        return;
+    }
+    let tiled = mgr.tiling
+        && !mgr.monitors[mi].workspaces[wi].floating.contains(&h)
+        && mgr.layout(mi, wi) != "floating";
+    if IsZoomed(hwnd).as_bool() {
+        let settled = do_restore(hwnd);
+        last_sent_forget(h);
+        slot_forget(h);
+        if settled && tiled {
+            ensure_visible(mgr, mi, wi);
+            retile_monitor(mgr, mi);
+        }
+        if refresh_fullscreen_window(hwnd) {
+            request_bar_mode_refresh();
+        }
+    } else {
+        cancel_glide();
+        unpark_tracked(h);
+        if tiled {
+            ensure_visible(mgr, mi, wi);
+            // app_keeps (#32) preserves a user-maximised tile only when
+            // LAST_SENT has an entry for it.
+            let pre_rect = window_rect_of(h);
+            LAST_SENT
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .entry(h)
+                .or_insert(pre_rect);
+        }
+        do_maximize(hwnd);
+        if refresh_fullscreen_window(hwnd) {
+            request_bar_mode_refresh();
+        }
+    }
+}
+
 /// One named action with its argument: the vocabulary extra hotkeys and
 /// bar clicks share (`switch_workspace 3`, `launch wt`, `launcher`...), so
 /// a name means the same wherever it is written. Manager thread.
 unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
     let core = match action {
+        "focus_left" => Some(Cmd::FocusGeo(Dir::Left)),
+        "focus_down" => Some(Cmd::FocusGeo(Dir::Down)),
+        "focus_up" => Some(Cmd::FocusGeo(Dir::Up)),
+        "focus_right" => Some(Cmd::FocusGeo(Dir::Right)),
         "focus_next" => Some(Cmd::FocusDir(1)),
         "focus_prev" => Some(Cmd::FocusDir(-1)),
         "swap_next" => Some(Cmd::SwapDir(1)),
@@ -13290,6 +13757,7 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
         "pause" => Some(Cmd::SetPaused(true)),
         "resume" => Some(Cmd::SetPaused(false)),
         "toggle_float" => Some(Cmd::ToggleFloat),
+        "toggle_pin" => Some(Cmd::TogglePin),
         "close" | "close_window" => Some(Cmd::CloseFocused),
         "terminal" => Some(Cmd::LaunchTerminal),
         "browser" => Some(Cmd::LaunchBrowser),
@@ -13320,6 +13788,9 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
             mgr.pending_launch_mon = cursor_hmon();
             launch(argument);
         }
+        "minimize" => minimize_focused(mgr),
+        "restore_last" => restore_last_minimized(mgr),
+        "toggle_maximize" => toggle_maximize_focused(mgr),
         "scratchpad" => toggle_scratchpad(mgr),
         "launcher" => open_launcher_popup(),
         "system_menu" => open_system_popup(),
@@ -13563,6 +14034,7 @@ unsafe fn untrack_window(mgr: &mut Manager, h: isize) {
         SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
     }
     unmark_hidden_by_us(h); // untracked -> marker would only go stale
+    mgr.unpin(h);
     let was_focus = mgr.focused().2 == h;
     if let Some((mi, wi, _)) = mgr.detach_window(h) {
         // Nothing places it from here on, and exit and crash rescue know only
@@ -13707,6 +14179,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                             .unwrap_or(ws.windows.len());
                         DropAt::Index(idx)
                     });
+                    mgr.unpin(h);
                     mgr.insert_window(h, mi, wi, at, floating);
                     mgr.restore_hidden_width(h, mi, wi);
                     // Debug (#31): where a new window went, and why.
@@ -14061,6 +14534,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     mgr.cfg.workspaces,
                     mgr.cfg.per_monitor,
                 );
+                mgr.reconcile_pinned();
                 // A lower count folds removed workspaces into workspace 0,
                 // and can make it the active one: their visibility flips.
                 normalize_visibility(mgr);
@@ -14239,9 +14713,30 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             if to_mi == from_mi && to_local == from_a {
                 return;
             }
+            let was_pinned = mgr.is_pinned(h);
             // Carries the floating flag: sending a floated window to another
             // workspace used to silently re-tile it (review B-07).
-            if !mgr.move_window(h, to_mi, to_local, None) {
+            if !mgr.send_to_workspace(h, to_mi, to_local) {
+                return;
+            }
+            if !mgr.cfg.follow_window_on_move {
+                if mgr.monitors[to_mi].active == to_local {
+                    retile_monitor_opts(mgr, to_mi, true);
+                } else {
+                    // Mark before hiding so the asynchronous hide event keeps membership.
+                    mark_hidden_by_us(h);
+                    SUPPRESS.store(true, Ordering::Relaxed);
+                    let _ = ShowWindow(hwnd_from(h), SW_HIDE);
+                    SUPPRESS.store(false, Ordering::Relaxed);
+                    snap_remove(mgr.monitors[to_mi].hmon, to_local);
+                    place_hidden_workspace(mgr, to_mi, to_local);
+                }
+                let next = mgr.monitors[from_mi].workspaces[from_a].focused;
+                if next != 0 {
+                    focus_window(next);
+                }
+                retile_monitor(mgr, from_mi);
+                bump_follow_settle();
                 return;
             }
             // On the same monitor the source workspace is about to be hidden by
@@ -14264,6 +14759,14 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
             if !to_shown {
                 switch_monitor_workspace(mgr, to_mi, to_local);
+                if was_pinned
+                    && mgr.monitors[to_mi].active == to_local
+                    && mgr.monitors[to_mi].workspaces[to_local]
+                        .floating
+                        .contains(&h)
+                {
+                    mgr.pinned.insert(h);
+                }
                 if !reflow_now {
                     // The capture the switch just took of from_a (its snapshot
                     // once the worker hands it back) still shows h in its old
@@ -14336,15 +14839,12 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             if h == 0 {
                 return;
             }
-            let ws = &mut mgr.monitors[mi].workspaces[a];
-            if let Some(p) = ws.floating.iter().position(|&x| x == h) {
-                ws.floating.remove(p);
+            if !mgr.flip_floating(mi, a, h) {
                 // The size given while floating becomes its mosaic size.
                 if let Some(s) = natural_dips(h) {
                     mgr.natural.insert(h, s);
                 }
             } else {
-                ws.floating.push(h);
                 // Floating windows are never placed: a parked tile would float
                 // off screen.
                 unpark_tracked(h);
@@ -14356,6 +14856,12 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // lie off the view: scroll to it, or it parks while focused.
             ensure_visible(mgr, mi, a);
             retile_monitor(mgr, mi);
+        }
+        Cmd::TogglePin => {
+            if let Some(pinned) = mgr.toggle_pin() {
+                let (_, _, h) = mgr.focused();
+                log_debug!("pin {h:#x} -> {pinned}");
+            }
         }
         Cmd::CloseFocused => {
             let (_, _, h) = mgr.focused();
@@ -14372,6 +14878,16 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // DWM surface: cold until it is placed on screen again.
             if IsIconic(hwnd_from(h)).as_bool() {
                 warm_forget(h);
+                if let Some((mi, wi)) = mgr.locate(h) {
+                    let ws = &mut mgr.monitors[mi].workspaces[wi];
+                    note_minimized_if_absent(&mut ws.minimized, h);
+                    if ws.focused == h {
+                        ws.focused = 0;
+                        ws.focused = focus_target(ws);
+                    }
+                }
+            } else if let Some((mi, wi)) = mgr.locate(h) {
+                forget_minimized(&mut mgr.monitors[mi].workspaces[wi].minimized, h);
             }
             // Resolved now, not when the event fired: commands queued ahead
             // of this one (MoveToWs, Remove, a switch) can move h.
@@ -20249,6 +20765,7 @@ fn manager_loop(cfg: Config) {
             pending_launch_mon: 0,
             natural: HashMap::new(),
             hidden_width: HashMap::new(),
+            pinned: std::collections::HashSet::new(),
         };
         log_monitors(&m);
         assign_existing_windows(&mut m);
@@ -30283,6 +30800,7 @@ mod tests {
             pending_launch_mon: 0,
             natural: HashMap::new(),
             hidden_width: HashMap::new(),
+            pinned: std::collections::HashSet::new(),
         }
     }
 
@@ -30308,6 +30826,19 @@ mod tests {
                     ws.focused
                 );
             }
+        }
+        for &p in &mgr.pinned {
+            let (mi, wi) = mgr
+                .locate(p)
+                .unwrap_or_else(|| panic!("pinned {p:#x} is not in any workspace"));
+            assert!(
+                mgr.monitors[mi].workspaces[wi].floating.contains(&p),
+                "pinned {p:#x} is not floating"
+            );
+            assert_eq!(
+                wi, mgr.monitors[mi].active,
+                "pinned {p:#x} is on inactive workspace {wi}"
+            );
         }
         seen.sort_unstable();
         let mut want = expect.to_vec();
@@ -30358,6 +30889,26 @@ mod tests {
             focus_became_empty(before, mgr.focused()),
             "empty to empty workspace"
         );
+    }
+
+    #[test]
+    fn silent_send_leaves_the_source_active_and_preserves_visible_destination_focus() {
+        let mut mgr = test_manager(2, 5);
+        mgr.cfg.follow_window_on_move = false;
+        mgr.cfg.per_monitor = true;
+        add(&mut mgr, 0, 0, 11, false);
+        add(&mut mgr, 0, 0, 12, true);
+        add(&mut mgr, 1, 0, 13, false);
+        let (mi, wi) = mgr.global_to_ml(4);
+        assert!(mgr.send_to_workspace(12, mi, wi));
+        assert_eq!(mgr.focused(), (0, 0, 11));
+        assert_eq!(mgr.monitors[0].workspaces[4].floating, [12]);
+        mgr.cfg.per_monitor = false;
+        let (mi, wi) = mgr.global_to_ml(1);
+        assert!(mgr.send_to_workspace(11, mi, wi));
+        assert_eq!(mgr.focused(), (0, 0, 0));
+        assert_eq!(mgr.monitors[1].workspaces[0].focused, 13);
+        assert_model_sound(&mgr, &[11, 12, 13]);
     }
 
     #[test]
@@ -30467,6 +31018,123 @@ mod tests {
         );
         assert_eq!(mgr.monitors[0].workspaces[0].focused, 0xB);
         assert_model_sound(&mgr, &[0xA, 0xB]);
+    }
+
+    #[test]
+    fn toggle_pin_only_pins_floating_windows_and_toggles_via_run_action() {
+        let mut mgr = test_manager(1, 3);
+        assert_eq!(mgr.toggle_pin(), None, "empty workspace");
+
+        add(&mut mgr, 0, 0, 0xA, false);
+        assert_eq!(mgr.toggle_pin(), None, "tiled window cannot be pinned");
+        assert!(!mgr.is_pinned(0xA));
+
+        add(&mut mgr, 0, 0, 0xB, true);
+        unsafe { run_action(&mut mgr, "toggle_pin", "") };
+        assert!(mgr.is_pinned(0xB));
+        assert!(mgr.stays_visible_on_switch(0, 0, 0xB));
+        assert_model_sound(&mgr, &[0xA, 0xB]);
+
+        unsafe { run_action(&mut mgr, "toggle_pin", "") };
+        assert!(!mgr.is_pinned(0xB));
+        assert!(!mgr.stays_visible_on_switch(0, 0, 0xB));
+        assert_model_sound(&mgr, &[0xA, 0xB]);
+    }
+
+    #[test]
+    fn pinned_floating_windows_follow_switches_on_their_monitor_only() {
+        let mut mgr = test_manager(2, 3);
+        add(&mut mgr, 0, 0, 0x10, false);
+        add(&mut mgr, 0, 0, 0x12, true);
+        add(&mut mgr, 0, 0, 0x11, true);
+        assert_eq!(mgr.toggle_pin(), Some(true));
+        add(&mut mgr, 0, 1, 0x20, false);
+
+        mgr.focused_mon = 1;
+        add(&mut mgr, 1, 0, 0x30, true);
+        assert_eq!(mgr.toggle_pin(), Some(true));
+        mgr.focused_mon = 0;
+
+        // Switch monitor 0 from ws 0 -> ws 1: only pinned 0x11 moves; ws 0
+        // repairs its focus, ws 1 keeps its own focus, monitor 1 is untouched.
+        let moved = mgr.carry_pinned_on_switch(0, 0, 1);
+        mgr.monitors[0].active = 1;
+        assert_eq!(moved, vec![0x11]);
+        assert_eq!(mgr.locate(0x11), Some((0, 1)));
+        assert!(mgr.monitors[0].workspaces[1].floating.contains(&0x11));
+        assert_eq!(mgr.monitors[0].workspaces[0].focused, 0x10);
+        assert_eq!(mgr.monitors[0].workspaces[1].focused, 0x20);
+        assert_eq!(mgr.locate(0x12), Some((0, 0)), "unpinned float stays put");
+        assert_eq!(mgr.locate(0x30), Some((1, 0)), "other monitor untouched");
+        assert_model_sound(&mgr, &[0x10, 0x11, 0x12, 0x20, 0x30]);
+
+        // Focus the pinned window, then switch to an empty workspace: it carries
+        // focus into the empty destination while ws 1 repairs its focus.
+        mgr.monitors[0].workspaces[1].focused = 0x11;
+        let moved = mgr.carry_pinned_on_switch(0, 1, 2);
+        mgr.monitors[0].active = 2;
+        assert_eq!(moved, vec![0x11]);
+        assert_eq!(mgr.monitors[0].workspaces[1].focused, 0x20);
+        assert_eq!(mgr.monitors[0].workspaces[2].focused, 0x11);
+        assert_model_sound(&mgr, &[0x10, 0x11, 0x12, 0x20, 0x30]);
+
+        // Unpin on ws 2: switching back to ws 0 leaves 0x11 behind on ws 2.
+        assert_eq!(mgr.toggle_pin(), Some(false));
+        let moved = mgr.carry_pinned_on_switch(0, 2, 0);
+        mgr.monitors[0].active = 0;
+        assert!(moved.is_empty());
+        assert_eq!(mgr.locate(0x11), Some((0, 2)));
+        assert_model_sound(&mgr, &[0x10, 0x11, 0x12, 0x20, 0x30]);
+    }
+
+    #[test]
+    fn pin_cleanup_covers_unfloat_detach_moves_and_rebuild() {
+        let mut mgr = test_manager(2, 3);
+        add(&mut mgr, 0, 0, 0xA, true);
+        assert_eq!(mgr.toggle_pin(), Some(true));
+        // Unfloating clears the pin.
+        assert!(!mgr.flip_floating(0, 0, 0xA));
+        assert!(!mgr.is_pinned(0xA));
+        assert_model_sound(&mgr, &[0xA]);
+
+        // Re-float, pin, then detach (untrack / close): clears the pin.
+        assert!(mgr.flip_floating(0, 0, 0xA));
+        assert_eq!(mgr.toggle_pin(), Some(true));
+        assert_eq!(mgr.detach_window(0xA), Some((0, 0, true)));
+        assert!(!mgr.is_pinned(0xA));
+        assert_model_sound(&mgr, &[]);
+
+        // Moving across monitors onto the other monitor's active workspace keeps
+        // the pin; sending silently to an inactive workspace unpins it.
+        add(&mut mgr, 0, 0, 0xB, true);
+        add(&mut mgr, 1, 0, 0xC, false);
+        assert_eq!(mgr.toggle_pin(), Some(true));
+        assert!(mgr.move_window(0xB, 1, 0, None));
+        assert!(
+            mgr.is_pinned(0xB),
+            "pinned float survives move to active ws"
+        );
+        assert_model_sound(&mgr, &[0xB, 0xC]);
+
+        mgr.cfg.follow_window_on_move = false;
+        assert!(mgr.send_to_workspace(0xB, 1, 2));
+        assert!(!mgr.is_pinned(0xB), "silent send to inactive ws unpins");
+        assert_model_sound(&mgr, &[0xB, 0xC]);
+
+        // Reconcile after monitor/workspace rebuild: drops dead and non-floating
+        // handles, and moves surviving pinned floats onto their monitor's active
+        // workspace without clobbering existing focus.
+        mgr.pinned.insert(0xDEAD);
+        mgr.pinned.insert(0xC); // tiled -> must be pruned
+        mgr.pinned.insert(0xB); // floating on inactive ws 2 -> moves to active ws 0
+        mgr.monitors[1].workspaces[0].focused = 0xC;
+        mgr.reconcile_pinned();
+        assert!(!mgr.is_pinned(0xDEAD));
+        assert!(!mgr.is_pinned(0xC));
+        assert!(mgr.is_pinned(0xB));
+        assert_eq!(mgr.locate(0xB), Some((1, 0)));
+        assert_eq!(mgr.monitors[1].workspaces[0].focused, 0xC);
+        assert_model_sound(&mgr, &[0xB, 0xC]);
     }
 
     // ---- switch bursts ------------------------------------------------------
@@ -34288,5 +34956,283 @@ mod tests {
             toast_grayscale_to_premul_argb(0x00FF_FFFF, 0x001A_1614),
             0xFF14_161A
         );
+    }
+
+    #[test]
+    fn minimized_history_restores_newest_on_current_workspace_and_prunes_stale() {
+        let mut hist = Vec::new();
+        note_minimized(&mut hist, 0);
+        assert!(hist.is_empty());
+        note_minimized(&mut hist, 10);
+        note_minimized(&mut hist, 20);
+        // Re-minimizing 10 moves it to the top; an echo for 20 does not reorder.
+        note_minimized(&mut hist, 10);
+        note_minimized_if_absent(&mut hist, 20);
+        assert_eq!(hist, vec![20, 10]);
+
+        let ws0 = [10, 20, 40];
+        let mut iconic = vec![10, 20];
+        let got = take_last_minimized(&mut hist, &ws0, |h| iconic.contains(&h));
+        assert_eq!(got, Some(10));
+        iconic.retain(|&h| h != 10);
+        assert_eq!(hist, vec![20]);
+
+        // Stale non-iconic entry (e.g. restored from taskbar) is pruned, and
+        // fallback picks a minimized window on ws0 absent from history.
+        iconic.retain(|&h| h != 20);
+        iconic.push(40);
+        let got = take_last_minimized(&mut hist, &ws0, |h| iconic.contains(&h));
+        assert_eq!(got, Some(40));
+        assert!(hist.is_empty());
+
+        // Entries absent from ws_windows are pruned too.
+        note_minimized(&mut hist, 99);
+        assert_eq!(take_last_minimized(&mut hist, &ws0, |h| h == 99), None);
+        assert!(hist.is_empty());
+    }
+
+    #[test]
+    fn minimize_and_restore_last_update_focus_history_and_retile() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, WS_MINIMIZE};
+        unsafe {
+            let set_iconic = |hwnd: HWND, on: bool| {
+                if on {
+                    let s = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                    SetWindowLongW(hwnd, GWL_STYLE, (s | WS_MINIMIZE.0) as i32);
+                } else {
+                    // Clearing WS_MINIMIZE alone leaves IsIconic true on Windows.
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                assert_eq!(IsIconic(hwnd).as_bool(), on, "test window state");
+            };
+            let (wa, wb, wc) = (
+                test_window(100, 100),
+                test_window(100, 100),
+                test_window(100, 100),
+            );
+            let (a, b, c) = (wa.0 as isize, wb.0 as isize, wc.0 as isize);
+            let mut mgr = test_manager(1, 2);
+            mgr.cfg.animations = false;
+            add(&mut mgr, 0, 0, a, false);
+            add(&mut mgr, 0, 0, b, false);
+            add(&mut mgr, 0, 1, c, false);
+
+            // Minimize c on workspace 1 first.
+            mgr.monitors[0].active = 1;
+            let mut focused = Vec::new();
+            minimize_focused_with(
+                &mut mgr,
+                |hwnd| {
+                    set_iconic(hwnd, true);
+                    IsIconic(hwnd).as_bool()
+                },
+                |_, h| focused.push(h),
+            );
+            assert!(IsIconic(wc).as_bool());
+            assert_eq!(mgr.monitors[0].workspaces[1].focused, 0);
+            assert!(focused.is_empty());
+            assert_eq!(mgr.monitors[0].workspaces[1].minimized, vec![c]);
+
+            // Switch to workspace 0, minimize b then a.
+            mgr.monitors[0].active = 0;
+            mgr.monitors[0].workspaces[0].focused = b;
+            minimize_focused_with(
+                &mut mgr,
+                |hwnd| {
+                    set_iconic(hwnd, true);
+                    IsIconic(hwnd).as_bool()
+                },
+                |_, h| focused.push(h),
+            );
+            assert_eq!(mgr.monitors[0].workspaces[0].focused, a);
+            assert_eq!(focused, vec![a]);
+            assert_eq!(mgr.monitors[0].workspaces[0].minimized, vec![b]);
+
+            // A delayed MINIMIZESTART echo for b does not reorder after a is minimized.
+            minimize_focused_with(
+                &mut mgr,
+                |hwnd| {
+                    set_iconic(hwnd, true);
+                    IsIconic(hwnd).as_bool()
+                },
+                |_, h| focused.push(h),
+            );
+            assert_eq!(mgr.monitors[0].workspaces[0].focused, 0);
+            assert_eq!(mgr.monitors[0].workspaces[0].minimized, vec![b, a]);
+            process(&mut mgr, Cmd::RetileFor(b));
+            assert_eq!(mgr.monitors[0].workspaces[0].minimized, vec![b, a]);
+
+            // restore_last on workspace 0 restores a first, then b, never c.
+            restore_last_minimized_with(
+                &mut mgr,
+                |hwnd| {
+                    set_iconic(hwnd, false);
+                    true
+                },
+                |_, h| focused.push(h),
+            );
+            assert!(!IsIconic(wa).as_bool());
+            assert!(IsIconic(wb).as_bool());
+            assert!(IsIconic(wc).as_bool());
+            assert_eq!(mgr.monitors[0].workspaces[0].focused, a);
+            assert_eq!(focused.last().copied(), Some(a));
+
+            restore_last_minimized_with(
+                &mut mgr,
+                |hwnd| {
+                    set_iconic(hwnd, false);
+                    true
+                },
+                |_, h| focused.push(h),
+            );
+            assert!(!IsIconic(wb).as_bool());
+            assert_eq!(mgr.monitors[0].workspaces[0].focused, b);
+            assert!(mgr.monitors[0].workspaces[0].minimized.is_empty());
+            assert_eq!(mgr.monitors[0].workspaces[1].minimized, vec![c]);
+
+            // Nothing left minimized on workspace 0: no-op and c stays minimized.
+            let focus_count = focused.len();
+            restore_last_minimized_with(
+                &mut mgr,
+                |hwnd| {
+                    set_iconic(hwnd, false);
+                    true
+                },
+                |_, h| focused.push(h),
+            );
+            assert_eq!(focused.len(), focus_count);
+            assert!(IsIconic(wc).as_bool());
+
+            // External minimize and restore via Cmd::RetileFor update history.
+            set_iconic(wa, true);
+            mgr.monitors[0].workspaces[0].focused = a;
+            process(&mut mgr, Cmd::RetileFor(a));
+            assert_eq!(mgr.monitors[0].workspaces[0].minimized, vec![a]);
+            assert_eq!(mgr.monitors[0].workspaces[0].focused, b);
+            set_iconic(wa, false);
+            process(&mut mgr, Cmd::RetileFor(a));
+            assert!(mgr.monitors[0].workspaces[0].minimized.is_empty());
+
+            // Untracking a minimized window prunes it from its workspace's history.
+            untrack_window(&mut mgr, c);
+            assert!(mgr.monitors[0].workspaces[1].minimized.is_empty());
+
+            // Empty workspace run_action dispatch arms are safe no-ops.
+            let mut empty = test_manager(1, 1);
+            run_action(&mut empty, "minimize", "");
+            run_action(&mut empty, "restore_last", "");
+            run_action(&mut empty, "toggle_maximize", "");
+
+            for w in [wa, wb, wc] {
+                let h = w.0 as isize;
+                last_sent_forget(h);
+                slot_forget(h);
+                let _ = DestroyWindow(w);
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_maximize_keeps_tiled_maximize_and_restores_into_layout() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZE;
+        unsafe {
+            let set_zoomed = |hwnd: HWND, on: bool| {
+                let s = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                let next = if on {
+                    s | WS_MAXIMIZE.0
+                } else {
+                    s & !WS_MAXIMIZE.0
+                };
+                SetWindowLongW(hwnd, GWL_STYLE, next as i32);
+            };
+            let wt = test_window(200, 200);
+            let wf = test_window(200, 200);
+            let (ht, hf) = (wt.0 as isize, wf.0 as isize);
+            let mi = nearest_monitor_info(&window_rect_of(ht)).expect("primary monitor");
+            let mut mgr = test_manager(1, 1);
+            mgr.cfg.animations = false;
+            mgr.monitors[0].hmon = MonitorFromWindow(wt, MONITOR_DEFAULTTONEAREST).0 as isize;
+            mgr.monitors[0].full = mi.rcMonitor;
+            mgr.monitors[0].base_work = mi.rcWork;
+            mgr.monitors[0].work_area = mi.rcWork;
+            add(&mut mgr, 0, 0, ht, false);
+            add(&mut mgr, 0, 0, hf, true);
+            mgr.monitors[0].workspaces[0].focused = ht;
+            last_sent_forget(ht);
+
+            // Maximizing a tiled window seeds LAST_SENT so app_keeps preserves it.
+            toggle_maximize_focused_with(
+                &mut mgr,
+                |hwnd| set_zoomed(hwnd, true),
+                |hwnd| {
+                    set_zoomed(hwnd, false);
+                    true
+                },
+            );
+            assert!(IsZoomed(wt).as_bool());
+            assert!(LAST_SENT
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.contains_key(&ht)));
+            let map = PlaceMap::new(&mgr, 0, 0);
+            assert!(app_keeps(ht, mi.rcWork, &map));
+
+            // Toggling again restores and retiles it back into its layout slot.
+            toggle_maximize_focused_with(
+                &mut mgr,
+                |hwnd| set_zoomed(hwnd, true),
+                |hwnd| {
+                    set_zoomed(hwnd, false);
+                    true
+                },
+            );
+            assert!(!IsZoomed(wt).as_bool());
+            assert!(LAST_SENT
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.contains_key(&ht)));
+
+            // Floating windows toggle maximize without being placed by retile.
+            mgr.monitors[0].workspaces[0].focused = hf;
+            last_sent_forget(hf);
+            toggle_maximize_focused_with(
+                &mut mgr,
+                |hwnd| set_zoomed(hwnd, true),
+                |hwnd| {
+                    set_zoomed(hwnd, false);
+                    true
+                },
+            );
+            assert!(IsZoomed(wf).as_bool());
+            assert!(LAST_SENT
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|s| !s.contains_key(&hf)));
+            toggle_maximize_focused_with(
+                &mut mgr,
+                |hwnd| set_zoomed(hwnd, true),
+                |hwnd| {
+                    set_zoomed(hwnd, false);
+                    true
+                },
+            );
+            assert!(!IsZoomed(wf).as_bool());
+            assert!(LAST_SENT
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|s| !s.contains_key(&hf)));
+
+            for w in [wt, wf] {
+                let h = w.0 as isize;
+                last_sent_forget(h);
+                slot_forget(h);
+                let _ = DestroyWindow(w);
+            }
+        }
     }
 }

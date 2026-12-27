@@ -1740,6 +1740,17 @@ impl App {
             ],
         );
         c.per_monitor = mode == "per_monitor";
+        toggle(
+            ui,
+            f,
+            (
+                "Follow moved windows",
+                "Switch to the destination when sending a window to another workspace.",
+                "follow_window_on_move",
+            ),
+            &mut c.follow_window_on_move,
+            d.follow_window_on_move,
+        );
         let keys = (compile_keys(c).issues, held(c));
         let defs = (dm.rows.ws.as_slice(), d.workspaces);
         let keys = (keys.0.as_slice(), keys.1.as_str());
@@ -5829,6 +5840,18 @@ const ACTIONS: &[(&str, &str, Arg)] = &[
     ("layout", "Set this workspace's layout", Arg::Layout),
     ("workspace_next", "Next workspace", Arg::None),
     ("workspace_prev", "Previous workspace", Arg::None),
+    ("focus_left", "Focus left", Arg::None),
+    ("focus_down", "Focus down", Arg::None),
+    ("focus_up", "Focus up", Arg::None),
+    ("focus_right", "Focus right", Arg::None),
+    ("minimize", "Minimize window", Arg::None),
+    (
+        "restore_last",
+        "Restore last minimized window here",
+        Arg::None,
+    ),
+    ("toggle_maximize", "Maximize or restore window", Arg::None),
+    ("toggle_pin", "Pin or unpin floating window", Arg::None),
     ("focus_next", "Focus next window", Arg::None),
     ("focus_prev", "Focus previous window", Arg::None),
     ("swap_next", "Swap with the next window", Arg::None),
@@ -6636,6 +6659,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("workspace_names", c.workspace_names.join(", ")),
         ("workspace_icons", c.workspace_icons.join(", ")),
         ("workspace_wallpapers", slots(&c.workspace_wallpapers)),
+        ("follow_window_on_move", b(c.follow_window_on_move)),
         ("start_tiled", b(c.start_tiled)),
         ("layout", c.layout.clone()),
         ("monitor_layouts", c.monitor_layouts.join(", ")),

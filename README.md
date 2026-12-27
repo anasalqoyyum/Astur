@@ -66,6 +66,32 @@ Alt is Left Alt. Change it in Settings > Shortcuts.
 
 Every other key and option is in Settings, and commented in `astur.conf`.
 
+### Optional Hyprland shortcuts
+
+Merge the [example settings](integrations/hyprland/astur.conf) into your config
+for five workspaces per monitor. Preserve any other shortcuts you use on the
+same `extra_hotkeys` line. The example moves game mode to Ctrl+Alt+Shift+P.
+
+Set `follow_window_on_move = false` to keep focus on the source workspace when
+you send a window with Alt+Shift+number, `move_to_workspace` or IPC `move`.
+The default is `true`.
+
+| Example shortcut | Action |
+|---|---|
+| Alt+Shift+H/J/K/L | Focus left, down, up or right |
+| Alt+Shift+[ or ] | Focus the previous or next window |
+| Alt+Shift+Enter | Promote the window to the first tile in Dwindle |
+| Alt+Shift+T | Toggle floating |
+| Alt+Shift+P | Pin or unpin a floating window across workspaces on its monitor |
+| Alt+M / Alt+Shift+M | Minimize / restore the last minimized window here |
+| Alt+Shift+F | Maximize or restore |
+| Alt+Q | Close |
+| Alt+- / Alt+= | Shrink or grow the current split |
+
+Float a window before pinning it. A pin keeps the window on its monitor as
+you change workspaces. Other windows can still cover it. Tiling it again,
+sending it silently to a hidden workspace or restarting Astur clears the pin.
+
 ### Background, updates and game mode (`astur.conf`)
 
 | Key | Default | Description |

@@ -712,6 +712,7 @@ mod tests {
             pending_launch_mon: 0,
             natural: Default::default(),
             hidden_width: Default::default(),
+            pinned: Default::default(),
         };
         mgr.cfg.per_monitor = per_monitor;
         mgr.cfg.workspace_names = vec!["Code \"main\"".into(), "Chat".into()];
