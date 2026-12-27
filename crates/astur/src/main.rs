@@ -20185,7 +20185,10 @@ unsafe fn tab_bars_sync() {
             hinst,
             None,
         ) {
-            Ok(h) => fresh.push(h.0 as isize),
+            Ok(h) => {
+                round_tab_bar(h);
+                fresh.push(h.0 as isize);
+            }
             Err(_) => {
                 log_error!("tab bar window could not be created");
                 break;
@@ -20221,12 +20224,6 @@ unsafe fn tab_bars_sync() {
                 continue;
             };
             let (mut moved, mut repaint) = tab_bar_diff(w.data.as_ref(), &d);
-            let reshape = w.hidden
-                || w.data.as_ref().is_none_or(|old| {
-                    old.dpi != d.dpi
-                        || old.rect.right - old.rect.left != d.rect.right - d.rect.left
-                        || old.rect.bottom - old.rect.top != d.rect.bottom - d.rect.top
-                });
             if w.hidden != fs {
                 // Coming back out of hiding is a full re-place.
                 moved = true;
@@ -20234,15 +20231,7 @@ unsafe fn tab_bars_sync() {
                 w.hidden = fs;
             }
             if moved || repaint {
-                ops.push((
-                    w.hwnd,
-                    d.rect,
-                    shown_of(&d),
-                    moved,
-                    repaint,
-                    fs,
-                    reshape.then_some(d.dpi),
-                ));
+                ops.push((w.hwnd, d.rect, shown_of(&d), moved, repaint, fs));
             }
             w.data = Some(d);
             wins.push(w);
@@ -20253,16 +20242,13 @@ unsafe fn tab_bars_sync() {
     for h in gone {
         let _ = DestroyWindow(hwnd_from(h));
     }
-    for (h, r, shown, moved, repaint, hide, shape_dpi) in ops {
+    for (h, r, shown, moved, repaint, hide) in ops {
         let hb = hwnd_from(h);
         // For the Alt-drag redirect (drag_root_at), which runs on this thread.
         SetWindowLongPtrW(hb, GWLP_USERDATA, shown);
         if hide {
             let _ = ShowWindow(hb, SW_HIDE);
             continue;
-        }
-        if let Some(dpi) = shape_dpi {
-            shape_tab_bar(hb, r.right - r.left, r.bottom - r.top, dpi);
         }
         if moved {
             let (w, ht) = (r.right - r.left, r.bottom - r.top);
@@ -20294,13 +20280,23 @@ unsafe fn tab_bars_sync() {
     }
 }
 
-unsafe fn shape_tab_bar(hwnd: HWND, width: i32, height: i32, dpi: u32) {
-    let diameter = (2 * dpi_px(8, dpi)).min(width).min(height);
-    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
-    // Windows takes ownership only when SetWindowRgn succeeds.
-    if !region.is_invalid() && SetWindowRgn(hwnd, region, false) == 0 {
-        let _ = DeleteObject(region);
-    }
+/// Ask DWM for native Windows 11 rounded corners and suppress the default 1px
+/// system border on the borderless popup. No-op on Windows 10 (pre-22000).
+unsafe fn round_tab_bar(hwnd: HWND) {
+    let pref = DWMWCP_ROUND;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &pref as *const _ as *const c_void,
+        core::mem::size_of_val(&pref) as u32,
+    );
+    let border: u32 = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border as *const _ as *const c_void,
+        core::mem::size_of_val(&border) as u32,
+    );
 }
 
 /// Repaint every tab bar: the fonts were dropped (bar_fonts_clear) and the
@@ -33820,22 +33816,25 @@ mod tests {
     }
 
     #[test]
-    fn tab_bar_region_clips_corners_and_tracks_resizing() {
-        use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetWindowRgn, PtInRegion};
+    fn tab_bar_requests_native_dwm_rounding_without_window_region() {
+        use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetWindowRgn, RGN_ERROR};
         let hwnd = test_window(300, 26);
         // Only the test thread uses this hidden window and the region copy.
         unsafe {
             let copy = CreateRectRgn(0, 0, 0, 0);
-            for (width, height, dpi) in [(300, 26, 96), (180, 39, 144)] {
-                shape_tab_bar(hwnd, width, height, dpi);
-                let _ = GetWindowRgn(hwnd, copy);
-                for x in [0, width - 1] {
-                    assert!(!PtInRegion(copy, x, 0).as_bool());
-                    assert!(!PtInRegion(copy, x, height - 1).as_bool());
-                    assert!(PtInRegion(copy, x, height / 2).as_bool());
-                }
-                assert!(PtInRegion(copy, width / 2, 0).as_bool());
-                assert!(!PtInRegion(copy, width, height / 2).as_bool());
+            round_tab_bar(hwnd);
+            // SetWindowRgn disables DWM rounded corners, so no GDI region may be set.
+            assert_eq!(GetWindowRgn(hwnd, copy), RGN_ERROR);
+            let mut pref = windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE(0);
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &mut pref as *mut _ as *mut c_void,
+                core::mem::size_of_val(&pref) as u32,
+            )
+            .is_ok()
+            {
+                assert_eq!(pref, DWMWCP_ROUND);
             }
             let _ = DeleteObject(copy);
             let _ = DestroyWindow(hwnd);
