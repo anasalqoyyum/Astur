@@ -133,9 +133,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
-    DestroyIcon, DestroyMenu, DrawIconEx, LoadIconW, PostQuitMessage, TrackPopupMenu, DI_NORMAL,
-    HICON, ICONINFO, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_STRING, SC_KEYMENU, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_LBUTTONDBLCLK, WM_SYSCOMMAND,
+    DestroyIcon, DestroyMenu, DrawIconEx, LoadCursorW, LoadIconW, PostQuitMessage, TrackPopupMenu,
+    DI_NORMAL, HICON, ICONINFO, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_STRING, SC_KEYMENU,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONDBLCLK, WM_SYSCOMMAND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
@@ -20221,6 +20221,12 @@ unsafe fn tab_bars_sync() {
                 continue;
             };
             let (mut moved, mut repaint) = tab_bar_diff(w.data.as_ref(), &d);
+            let reshape = w.hidden
+                || w.data.as_ref().is_none_or(|old| {
+                    old.dpi != d.dpi
+                        || old.rect.right - old.rect.left != d.rect.right - d.rect.left
+                        || old.rect.bottom - old.rect.top != d.rect.bottom - d.rect.top
+                });
             if w.hidden != fs {
                 // Coming back out of hiding is a full re-place.
                 moved = true;
@@ -20228,7 +20234,15 @@ unsafe fn tab_bars_sync() {
                 w.hidden = fs;
             }
             if moved || repaint {
-                ops.push((w.hwnd, d.rect, shown_of(&d), moved, repaint, fs));
+                ops.push((
+                    w.hwnd,
+                    d.rect,
+                    shown_of(&d),
+                    moved,
+                    repaint,
+                    fs,
+                    reshape.then_some(d.dpi),
+                ));
             }
             w.data = Some(d);
             wins.push(w);
@@ -20239,13 +20253,16 @@ unsafe fn tab_bars_sync() {
     for h in gone {
         let _ = DestroyWindow(hwnd_from(h));
     }
-    for (h, r, shown, moved, repaint, hide) in ops {
+    for (h, r, shown, moved, repaint, hide, shape_dpi) in ops {
         let hb = hwnd_from(h);
         // For the Alt-drag redirect (drag_root_at), which runs on this thread.
         SetWindowLongPtrW(hb, GWLP_USERDATA, shown);
         if hide {
             let _ = ShowWindow(hb, SW_HIDE);
             continue;
+        }
+        if let Some(dpi) = shape_dpi {
+            shape_tab_bar(hb, r.right - r.left, r.bottom - r.top, dpi);
         }
         if moved {
             let (w, ht) = (r.right - r.left, r.bottom - r.top);
@@ -20274,6 +20291,15 @@ unsafe fn tab_bars_sync() {
             // show stale pixels at its new place for a frame.
             let _ = UpdateWindow(hb);
         }
+    }
+}
+
+unsafe fn shape_tab_bar(hwnd: HWND, width: i32, height: i32, dpi: u32) {
+    let diameter = (2 * dpi_px(8, dpi)).min(width).min(height);
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+    // Windows takes ownership only when SetWindowRgn succeeds.
+    if !region.is_invalid() && SetWindowRgn(hwnd, region, false) == 0 {
+        let _ = DeleteObject(region);
     }
 }
 
@@ -29147,6 +29173,7 @@ fn main() {
         // the window before it is first shown (UpdateWindow in the sync).
         let tabs_wc = WNDCLASSW {
             lpfnWndProc: Some(tab_wndproc),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hInstance: hinst,
             lpszClassName: w!("astur_tabs"),
             ..Default::default()
@@ -33790,6 +33817,29 @@ mod tests {
         // Untabbed: no bar.
         s.cols.get_mut(&1).unwrap().tabbed = false;
         assert!(slots(&s, A, vec![], 26).is_empty());
+    }
+
+    #[test]
+    fn tab_bar_region_clips_corners_and_tracks_resizing() {
+        use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetWindowRgn, PtInRegion};
+        let hwnd = test_window(300, 26);
+        // Only the test thread uses this hidden window and the region copy.
+        unsafe {
+            let copy = CreateRectRgn(0, 0, 0, 0);
+            for (width, height, dpi) in [(300, 26, 96), (180, 39, 144)] {
+                shape_tab_bar(hwnd, width, height, dpi);
+                let _ = GetWindowRgn(hwnd, copy);
+                for x in [0, width - 1] {
+                    assert!(!PtInRegion(copy, x, 0).as_bool());
+                    assert!(!PtInRegion(copy, x, height - 1).as_bool());
+                    assert!(PtInRegion(copy, x, height / 2).as_bool());
+                }
+                assert!(PtInRegion(copy, width / 2, 0).as_bool());
+                assert!(!PtInRegion(copy, width, height / 2).as_bool());
+            }
+            let _ = DeleteObject(copy);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]
