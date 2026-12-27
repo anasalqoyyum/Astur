@@ -4449,6 +4449,7 @@ fn hotkey_ui(
     let arg = action_info(&h.action).map(|a| a.2);
     if h.action != before {
         h.argument = match arg {
+            Some(Arg::Pixels) => "50",
             Some(Arg::Workspace) => "1",
             Some(Arg::Layout) => LAYOUTS[0],
             _ => "",
@@ -4469,6 +4470,9 @@ fn hotkey_ui(
                 .map(|&l| (l, layout_label(l)))
                 .collect();
             combo(ui, "layout", &mut h.argument, &opts, 190.0);
+        }
+        Some(Arg::Pixels) => {
+            cell(ui, &mut h.argument, "Pixels, e.g. -50", 110.0);
         }
         Some(Arg::Command) => {
             cell(ui, &mut h.argument, "Command, e.g. wt -p Ubuntu", 160.0);
@@ -5823,6 +5827,7 @@ enum Arg {
     None,
     Workspace,
     Layout,
+    Pixels,
     Command,
 }
 
@@ -5840,6 +5845,18 @@ const ACTIONS: &[(&str, &str, Arg)] = &[
     ("layout", "Set this workspace's layout", Arg::Layout),
     ("workspace_next", "Next workspace", Arg::None),
     ("workspace_prev", "Previous workspace", Arg::None),
+    ("resize_width", "Resize width", Arg::Pixels),
+    ("resize_height", "Resize height", Arg::Pixels),
+    ("swap_split", "Swap split sides", Arg::None),
+    ("toggle_split", "Rotate split", Arg::None),
+    ("toggle_group", "Toggle group", Arg::None),
+    ("leave_group", "Leave group", Arg::None),
+    ("group_next", "Next tab", Arg::None),
+    ("group_prev", "Previous tab", Arg::None),
+    ("group_left", "Group with left neighbor", Arg::None),
+    ("group_down", "Group with lower neighbor", Arg::None),
+    ("group_up", "Group with upper neighbor", Arg::None),
+    ("group_right", "Group with right neighbor", Arg::None),
     ("focus_left", "Focus left", Arg::None),
     ("focus_down", "Focus down", Arg::None),
     ("focus_up", "Focus up", Arg::None),
@@ -6283,6 +6300,9 @@ fn hotkey_check(h: &HotkeyDef) -> Result<HotkeyDef, String> {
             Err("Pick a workspace number".into())
         }
         Arg::Layout if layout_step(&[], "", &h.argument).is_none() => Err("Pick a layout".into()),
+        Arg::Pixels if !h.argument.parse::<i32>().is_ok_and(|n| n != 0) => {
+            Err("Enter a nonzero pixel change".into())
+        }
         Arg::Command if h.argument.is_empty() => Err("Type the command to run".into()),
         _ => round_trip(h, format_hotkeys, parse_hotkeys),
     }

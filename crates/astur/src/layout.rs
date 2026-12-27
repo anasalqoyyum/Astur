@@ -63,79 +63,202 @@ pub(crate) fn split_ratio(splits: &[f32], i: usize) -> f32 {
     splits.get(i).copied().unwrap_or(0.5).clamp(0.05, 0.95)
 }
 
-/// Dwindle/spiral layout (spiral default): each window takes a
-/// fraction (`splits[i]`, default half) of the remaining space, alternating the
-/// split along the longer side, so windows spiral toward the bottom corner.
-/// Resizing a window edits the relevant `splits` entry (see `resize_dwindle`).
-pub(crate) fn dwindle_layout(
-    area: RECT,
-    n: usize,
-    outer: i32,
-    inner: i32,
-    splits: &[f32],
-) -> Vec<RECT> {
-    let mut out = Vec::with_capacity(n);
-    if n == 0 {
-        return out;
-    }
-    let mut cur = RECT {
-        left: area.left + outer,
-        top: area.top + outer,
-        right: area.right - outer,
-        bottom: area.bottom - outer,
-    };
-    if cur.right <= cur.left || cur.bottom <= cur.top {
-        return out;
-    }
-    for i in 0..n {
-        if i == n - 1 {
-            out.push(cur);
-            break;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Axis {
+    Width,
+    Height,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SplitOverride {
+    axis: Option<Axis>,
+    reversed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SplitEdit {
+    Swap,
+    Rotate,
+    Resize(Axis, i32),
+    Drag(RECT),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Dwindle {
+    pub area: RECT,
+    pub outer: i32,
+    pub inner: i32,
+    pub count: usize,
+}
+
+impl Dwindle {
+    fn start(self) -> RECT {
+        RECT {
+            left: self.area.left + self.outer,
+            top: self.area.top + self.outer,
+            right: self.area.right - self.outer,
+            bottom: self.area.bottom - self.outer,
         }
+    }
+
+    // Placement and every resize must replay the same cascade, including fitted gaps.
+    fn split(
+        self,
+        cur: &mut RECT,
+        ratio: f32,
+        setting: SplitOverride,
+    ) -> Option<(RECT, Axis, i32)> {
         let w = cur.right - cur.left;
         let h = cur.bottom - cur.top;
-        // No room for another split: give every remaining window the rect we
-        // have. Dropping them would leave real windows wherever they happened
-        // to be, which is worse than a stack.
         if w.max(h) < MIN_TILE * 2 {
-            for _ in i..n {
-                out.push(cur);
-            }
-            break;
+            return None;
         }
-        let r = split_ratio(splits, i);
-        if w >= h {
-            // See the note in master_stack: an unclamped gap wider than the
-            // remaining space made `half` negative and inverted the rect.
-            let gap = fitted_gap(w, 2, inner);
-            let half = (((w - gap) as f32 * r) as i32).max(1);
-            out.push(RECT {
-                left: cur.left,
-                top: cur.top,
-                right: cur.left + half,
-                bottom: cur.bottom,
-            });
-            cur.left += half + gap;
+        let auto = if w >= h { Axis::Width } else { Axis::Height };
+        let axis = setting
+            .axis
+            .filter(|a| (if *a == Axis::Width { w } else { h }) >= MIN_TILE * 2)
+            .unwrap_or(auto);
+        let mut tile = *cur;
+        let (lo, hi, start, end) = match axis {
+            Axis::Width => (
+                &mut cur.left,
+                &mut cur.right,
+                &mut tile.left,
+                &mut tile.right,
+            ),
+            Axis::Height => (
+                &mut cur.top,
+                &mut cur.bottom,
+                &mut tile.top,
+                &mut tile.bottom,
+            ),
+        };
+        let gap = fitted_gap(*hi - *lo, 2, self.inner);
+        let available = *hi - *lo - gap;
+        let size = ((available as f32 * ratio) as i32).clamp(1, available - 1);
+        if setting.reversed {
+            *start = *hi - size;
+            *hi = *start - gap;
         } else {
-            let gap = fitted_gap(h, 2, inner);
-            let half = (((h - gap) as f32 * r) as i32).max(1);
-            out.push(RECT {
-                left: cur.left,
-                top: cur.top,
-                right: cur.right,
-                bottom: cur.top + half,
-            });
-            cur.top += half + gap;
+            *end = *lo + size;
+            *lo = *end + gap;
         }
-        if cur.right <= cur.left || cur.bottom <= cur.top {
-            // Belt and braces: never emit an inverted rect, whatever the gaps.
-            for _ in i + 1..n {
-                out.push(*out.last().expect("pushed above"));
-            }
-            break;
-        }
+        Some((tile, axis, available))
     }
-    out
+
+    pub fn tiles(self, ratios: &[f32], overrides: &[SplitOverride]) -> Vec<RECT> {
+        let mut cur = self.start();
+        let mut out = Vec::with_capacity(self.count);
+        if cur.right <= cur.left || cur.bottom <= cur.top {
+            return out;
+        }
+        for i in 0..self.count.saturating_sub(1) {
+            let setting = overrides.get(i).copied().unwrap_or_default();
+            let Some((tile, _, _)) = self.split(&mut cur, split_ratio(ratios, i), setting) else {
+                break;
+            };
+            out.push(tile);
+        }
+        out.resize(self.count, cur);
+        out
+    }
+
+    pub fn edit(
+        self,
+        ratios: &mut Vec<f32>,
+        overrides: &mut Vec<SplitOverride>,
+        index: usize,
+        edit: SplitEdit,
+    ) {
+        if self.count < 2 || index >= self.count {
+            return;
+        }
+        let mut cur = self.start();
+        if cur.right <= cur.left || cur.bottom <= cur.top {
+            return;
+        }
+        let mut target = None;
+        // A wider parent can become taller than it is wide during a resize.
+        // Keep its descendants on the same axes so their sizes remain predictable.
+        for i in 0..self.count - 1 {
+            let setting = overrides.get(i).copied().unwrap_or_default();
+            let Some((tile, axis, available)) =
+                self.split(&mut cur, split_ratio(ratios, i), setting)
+            else {
+                break;
+            };
+            if matches!(edit, SplitEdit::Resize(..) | SplitEdit::Drag(_)) {
+                if overrides.len() <= i {
+                    overrides.resize(i + 1, SplitOverride::default());
+                }
+                overrides[i].axis.get_or_insert(axis);
+            }
+            if i > index || matches!(edit, SplitEdit::Resize(wanted, _) if wanted != axis) {
+                continue;
+            }
+            let size = match axis {
+                Axis::Width => tile.right - tile.left,
+                Axis::Height => tile.bottom - tile.top,
+            };
+            target = Some((i, axis, available, size));
+        }
+        let Some((i, axis, available, size)) = target else {
+            return;
+        };
+        if overrides.len() <= i {
+            overrides.resize(i + 1, SplitOverride::default());
+        }
+        let px = match edit {
+            SplitEdit::Swap => {
+                overrides[i].reversed ^= true;
+                return;
+            }
+            SplitEdit::Rotate => {
+                overrides[i].axis = Some(match axis {
+                    Axis::Width => Axis::Height,
+                    Axis::Height => Axis::Width,
+                });
+                return;
+            }
+            SplitEdit::Resize(_, delta) => size.saturating_add(if index == i {
+                delta
+            } else {
+                delta.saturating_neg()
+            }),
+            SplitEdit::Drag(rect) => {
+                let requested = match axis {
+                    Axis::Width => rect.right - rect.left,
+                    Axis::Height => rect.bottom - rect.top,
+                };
+                if index == i {
+                    requested
+                } else {
+                    available - requested
+                }
+            }
+        };
+        if ratios.len() <= i {
+            ratios.resize(i + 1, 0.5);
+        }
+        let ratio = (px as f32 / available as f32).clamp(0.05, 0.95);
+        // Placement truncates fractional pixels. Avoid losing a pixel on a round trip.
+        ratios[i] = if (ratio * available as f32) < px as f32 && ratio < 0.95 {
+            ratio.next_up()
+        } else {
+            ratio
+        };
+    }
+}
+
+#[cfg(test)]
+fn dwindle_layout(area: RECT, n: usize, outer: i32, inner: i32, splits: &[f32]) -> Vec<RECT> {
+    Dwindle {
+        area,
+        count: n,
+        outer,
+        inner,
+    }
+    .tiles(splits, &[])
 }
 
 /// True while `dwindle_layout` can still give every window its own tile. Above
@@ -632,74 +755,6 @@ pub(crate) fn edge_inset(area: RECT, g: [i32; 4]) -> (RECT, i32) {
         bottom: area.bottom - b,
     };
     (inset, base)
-}
-
-/// Update `splits` so the dwindle window at tiled index `idx` matches the size
-/// the user dragged it to (`new`). Replays the cascade to find that window's
-/// split level + axis, then back-computes the ratio. Neighbours reflow to fill.
-pub(crate) fn resize_dwindle(
-    splits: &mut Vec<f32>,
-    area: RECT,
-    n: usize,
-    outer: i32,
-    inner: i32,
-    idx: usize,
-    new: RECT,
-) {
-    if n < 2 {
-        return;
-    }
-    // The window at idx owns split level idx (it takes the first part); the very
-    // last window instead shares level n-2 (it is that split's remainder).
-    let (level, is_remainder) = if idx < n - 1 {
-        (idx, false)
-    } else {
-        (n - 2, true)
-    };
-    if splits.len() < n - 1 {
-        splits.resize(n - 1, 0.5);
-    }
-    // Replay the cascade up to `level` to find that split's available rect.
-    let mut cur = RECT {
-        left: area.left + outer,
-        top: area.top + outer,
-        right: area.right - outer,
-        bottom: area.bottom - outer,
-    };
-    // Must replay EXACTLY what dwindle_layout does, gap clamping included, or a
-    // drag maps onto the wrong split level.
-    for i in 0..level {
-        let w = cur.right - cur.left;
-        let h = cur.bottom - cur.top;
-        let r = split_ratio(splits, i);
-        if w >= h {
-            let gap = fitted_gap(w, 2, inner);
-            let half = (((w - gap) as f32 * r) as i32).max(1);
-            cur.left += half + gap;
-        } else {
-            let gap = fitted_gap(h, 2, inner);
-            let half = (((h - gap) as f32 * r) as i32).max(1);
-            cur.top += half + gap;
-        }
-    }
-    let w = cur.right - cur.left;
-    let h = cur.bottom - cur.top;
-    let vertical = w >= h;
-    let gap = fitted_gap(if vertical { w } else { h }, 2, inner);
-    let avail = (if vertical { w } else { h } - gap).max(1) as f32;
-    let new_size = if vertical {
-        new.right - new.left
-    } else {
-        new.bottom - new.top
-    } as f32;
-    // First-half window: ratio = its size / available. Remainder window: it gets
-    // (1 - ratio), so ratio = 1 - its size / available.
-    let ratio = if is_remainder {
-        1.0 - new_size / avail
-    } else {
-        new_size / avail
-    };
-    splits[level] = ratio.clamp(0.05, 0.95);
 }
 
 // ---- scrolling strip (Niri-style) --------------------------------------------
@@ -1344,6 +1399,107 @@ mod tests {
     }
 
     #[test]
+    fn dwindle_edits_replay_nested_splits_and_preserve_the_other_side() {
+        let grid = Dwindle {
+            area: r(0, 0, 1200, 800),
+            count: 3,
+            outer: 0,
+            inner: 0,
+        };
+        let mut ratios = vec![];
+        let mut overrides = vec![];
+        grid.edit(
+            &mut ratios,
+            &mut overrides,
+            2,
+            SplitEdit::Resize(Axis::Width, 50),
+        );
+        grid.edit(
+            &mut ratios,
+            &mut overrides,
+            2,
+            SplitEdit::Resize(Axis::Height, -50),
+        );
+        assert_eq!(
+            grid.tiles(&ratios, &overrides),
+            [
+                r(0, 0, 550, 800),
+                r(550, 0, 1200, 450),
+                r(550, 450, 1200, 800)
+            ]
+        );
+        grid.edit(&mut ratios, &mut overrides, 2, SplitEdit::Swap);
+        assert_eq!(grid.tiles(&ratios, &overrides)[2], r(550, 0, 1200, 350));
+        grid.edit(&mut ratios, &mut overrides, 1, SplitEdit::Rotate);
+        grid.edit(
+            &mut ratios,
+            &mut overrides,
+            2,
+            SplitEdit::Drag(r(0, 0, 250, 800)),
+        );
+        assert_eq!(
+            grid.tiles(&ratios, &overrides),
+            [r(0, 0, 550, 800), r(800, 0, 1200, 800), r(550, 0, 800, 800)]
+        );
+    }
+
+    #[test]
+    fn dwindle_skips_missing_axes_and_clamps_reversed_splits_with_gaps() {
+        let grid = Dwindle {
+            area: r(0, 0, 1010, 610),
+            count: 2,
+            outer: 5,
+            inner: 6,
+        };
+        let mut ratios = vec![];
+        let mut overrides = vec![];
+        grid.edit(
+            &mut ratios,
+            &mut overrides,
+            0,
+            SplitEdit::Resize(Axis::Height, 50),
+        );
+        assert!(ratios.is_empty());
+        grid.edit(&mut ratios, &mut overrides, 0, SplitEdit::Swap);
+        grid.edit(
+            &mut ratios,
+            &mut overrides,
+            0,
+            SplitEdit::Resize(Axis::Width, 50),
+        );
+        assert_eq!(
+            grid.tiles(&ratios, &overrides),
+            [r(458, 5, 1005, 605), r(5, 5, 452, 605)]
+        );
+        grid.edit(
+            &mut ratios,
+            &mut overrides,
+            1,
+            SplitEdit::Resize(Axis::Width, i32::MIN),
+        );
+        assert_eq!(ratios[0], 0.95);
+    }
+
+    #[test]
+    fn resizing_a_parent_preserves_the_descendant_axis() {
+        let grid = Dwindle {
+            area: r(0, 0, 1200, 620),
+            count: 3,
+            outer: 0,
+            inner: 0,
+        };
+        let mut ratios = vec![];
+        let mut overrides = vec![];
+        grid.edit(
+            &mut ratios,
+            &mut overrides,
+            2,
+            SplitEdit::Resize(Axis::Width, 50),
+        );
+        assert_eq!(grid.tiles(&ratios, &overrides)[2], r(550, 310, 1200, 620));
+    }
+
+    #[test]
     fn dwindle_single_is_area_minus_outer() {
         let v = dwindle_layout(r(0, 0, 100, 100), 1, 8, 4, &[]);
         assert_eq!(v, vec![r(8, 8, 92, 92)]);
@@ -1402,7 +1558,18 @@ mod tests {
         let mut splits = vec![0.5];
         let area = r(0, 0, 200, 100);
         // n=2, inner 0: drag window 0 to width 120 -> ratio 0.6.
-        resize_dwindle(&mut splits, area, 2, 0, 0, 0, r(0, 0, 120, 100));
+        Dwindle {
+            area,
+            count: 2,
+            outer: 0,
+            inner: 0,
+        }
+        .edit(
+            &mut splits,
+            &mut Vec::new(),
+            0,
+            SplitEdit::Drag(r(0, 0, 120, 100)),
+        );
         assert!((splits[0] - 0.6).abs() < 1e-3, "got {}", splits[0]);
     }
 
@@ -1411,7 +1578,18 @@ mod tests {
         let mut splits = vec![0.5];
         let area = r(0, 0, 200, 100);
         // The last window is the remainder of level 0: width 120 -> ratio 1-0.6.
-        resize_dwindle(&mut splits, area, 2, 0, 0, 1, r(80, 0, 200, 100));
+        Dwindle {
+            area,
+            count: 2,
+            outer: 0,
+            inner: 0,
+        }
+        .edit(
+            &mut splits,
+            &mut Vec::new(),
+            1,
+            SplitEdit::Drag(r(80, 0, 200, 100)),
+        );
         assert!((splits[0] - 0.4).abs() < 1e-3, "got {}", splits[0]);
     }
 
@@ -1557,7 +1735,18 @@ mod tests {
     #[test]
     fn resize_dwindle_noop_when_single() {
         let mut splits = vec![0.5];
-        resize_dwindle(&mut splits, r(0, 0, 200, 100), 1, 0, 0, 0, r(0, 0, 50, 50));
+        Dwindle {
+            area: r(0, 0, 200, 100),
+            count: 1,
+            outer: 0,
+            inner: 0,
+        }
+        .edit(
+            &mut splits,
+            &mut Vec::new(),
+            0,
+            SplitEdit::Drag(r(0, 0, 50, 50)),
+        );
         assert_eq!(splits, vec![0.5]);
     }
 

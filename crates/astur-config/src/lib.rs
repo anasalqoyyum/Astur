@@ -2066,6 +2066,9 @@ async_window_pos = true
 # Escape literal field separators with a leading backslash.
 # Next / previous workspace on the focused monitor: workspace_next and
 # workspace_prev, e.g. MOD+CTRL+RIGHT|workspace_next| ;; MOD+CTRL+LEFT|workspace_prev|
+# Dwindle supports resize_width and resize_height with signed pixel amounts,
+# swap_split, toggle_split, toggle_group, leave_group, group_prev, group_next
+# and group_left, group_down, group_up, group_right.
 # Actions include focus_left, focus_down, focus_up, focus_right, minimize,
 # restore_last, toggle_maximize and toggle_pin (floating windows only).
 extra_hotkeys = ALT+GRAVE|scratchpad|
@@ -5757,11 +5760,30 @@ outer_gap = 4
         let lookup = |s: &str| keys[&parse_chord(s, c.main_key).unwrap()];
         for (key, action) in [
             ("ALT+Q", Action::CloseWindow),
-            ("ALT+-", Action::ShrinkMaster),
-            ("ALT+=", Action::GrowMaster),
             ("ALT+CTRL+SHIFT+P", Action::TogglePause),
         ] {
             assert_eq!(lookup(key).0, action);
+        }
+        for (chord, name, arg) in [
+            ("ALT+-", "resize_width", "-50"),
+            ("ALT+=", "resize_width", "50"),
+            ("ALT+SHIFT+-", "resize_height", "-50"),
+            ("ALT+SHIFT+=", "resize_height", "50"),
+            ("ALT+SHIFT+X", "swap_split", ""),
+            ("ALT+SHIFT+Y", "toggle_split", ""),
+            ("ALT+SHIFT+G", "toggle_group", ""),
+            ("ALT+Semicolon", "leave_group", ""),
+            ("ALT+[", "group_prev", ""),
+            ("ALT+]", "group_next", ""),
+            ("ALT+CTRL+SHIFT+Left", "group_left", ""),
+            ("ALT+CTRL+SHIFT+Right", "group_right", ""),
+            ("ALT+CTRL+SHIFT+Up", "group_up", ""),
+            ("ALT+CTRL+SHIFT+Down", "group_down", ""),
+        ] {
+            let (action, i) = lookup(chord);
+            assert_eq!(action, Action::Extra, "{chord}");
+            let bind = &c.extra_hotkeys[i as usize];
+            assert_eq!((bind.action.as_str(), bind.argument.as_str()), (name, arg));
         }
         assert_eq!(lookup("ALT+SHIFT+5"), (Action::MoveToWorkspace, 4));
         for (key, expected) in [

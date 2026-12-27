@@ -32,11 +32,11 @@ mod yasb;
 use astur_config as config;
 use config::{config_path, load_config, Config, HotkeyDef, WindowRule};
 use layout::{
-    clamp_offset, classify, columns_layout, drag_width, dwindle_layout, edge_inset, grid_layout,
-    master_stack, monocle_layout, mosaic_fit, mosaic_insert, mosaic_layout, mosaic_pick,
-    mosaic_resized, next_preset, park_spot, peek_px, resize_dwindle, rows_layout, scroll_to_show,
-    snap_offset, split_ratio, strip_base, strip_layout, strip_layout_v, strip_spans, transpose,
-    Center, StripCol, StripOut, Vis, MOSAIC_MAX,
+    clamp_offset, classify, columns_layout, drag_width, edge_inset, grid_layout, master_stack,
+    monocle_layout, mosaic_fit, mosaic_insert, mosaic_layout, mosaic_pick, mosaic_resized,
+    next_preset, park_spot, peek_px, rows_layout, scroll_to_show, snap_offset, split_ratio,
+    strip_base, strip_layout, strip_layout_v, strip_spans, transpose, Axis, Center, Dwindle,
+    SplitEdit, SplitOverride, StripCol, StripOut, Vis, MOSAIC_MAX,
 };
 
 use windows::core::{w, PCWSTR};
@@ -4239,6 +4239,34 @@ enum DropAt {
     Last,          // a new column at the strip's end
 }
 
+struct WindowGroup {
+    members: Vec<isize>,
+    active: isize,
+}
+
+impl WindowGroup {
+    fn cycle(&self, live: &[isize], h: isize, forward: bool) -> Option<isize> {
+        let i = self.members.iter().position(|&w| w == h)?;
+        let len = self.members.len();
+        (1..len)
+            .map(|step| {
+                self.members[if forward {
+                    (i + step) % len
+                } else {
+                    (i + len - step) % len
+                }]
+            })
+            .find(|w| live.contains(w))
+    }
+
+    fn shown(&self, live: &[isize], focus: isize) -> Option<isize> {
+        [focus, self.active]
+            .into_iter()
+            .chain(self.members.iter().copied())
+            .find(|h| self.members.contains(h) && live.contains(h))
+    }
+}
+
 struct Workspace {
     windows: Vec<isize>,  // all managed windows in this workspace (tiled order)
     floating: Vec<isize>, // subset of `windows` excluded from tiling
@@ -4247,6 +4275,8 @@ struct Workspace {
     // tiled-window index). Each is the fraction the window at that level takes of
     // its split; missing/extra entries default to 0.5. Edited by resizing.
     splits: Vec<f32>,
+    overrides: Vec<SplitOverride>,
+    groups: Vec<WindowGroup>,
     // Scrolling-layout columns, widths and scroll position. Only the
     // scrolling layout reads it; `windows` stays the membership and order.
     strip: Strip,
@@ -4265,10 +4295,111 @@ impl Workspace {
             floating: Vec::new(),
             focused: 0,
             splits: Vec::new(),
+            overrides: Vec::new(),
+            groups: Vec::new(),
             strip: Strip::default(),
             layout: None,
             minimized: Vec::new(),
         }
+    }
+
+    fn group_index(&self, h: isize) -> Option<usize> {
+        self.groups.iter().position(|g| g.members.contains(&h))
+    }
+
+    fn leave_group(&mut self, h: isize) {
+        let Some(i) = self.group_index(h) else { return };
+        let g = &mut self.groups[i];
+        g.members.retain(|&w| w != h);
+        if g.members.len() < 2 {
+            self.groups.remove(i);
+        } else if g.active == h {
+            g.active = g.members[0];
+        }
+    }
+
+    fn toggle_group(&mut self, h: isize) {
+        if let Some(i) = self.group_index(h) {
+            self.groups.remove(i);
+        } else {
+            self.groups.push(WindowGroup {
+                members: vec![h],
+                active: h,
+            });
+        }
+    }
+
+    fn join_group(&mut self, anchor: isize, other: isize) {
+        if anchor == other {
+            return;
+        }
+        self.leave_group(other);
+        if self.group_index(anchor).is_none() {
+            self.toggle_group(anchor);
+        }
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|g| g.members.contains(&anchor))
+            .unwrap();
+        group.members.push(other);
+        group.active = self.focused;
+        // Keep the group together in window order so closing its first tab keeps its slot.
+        self.windows.retain(|&w| w != other);
+        let pos = self
+            .windows
+            .iter()
+            .rposition(|w| group.members.contains(w))
+            .unwrap();
+        self.windows.insert(pos + 1, other);
+    }
+
+    fn dwindle_tiles(&self, live: &[isize]) -> Vec<isize> {
+        let mut tiles = Vec::with_capacity(live.len());
+        for &h in live {
+            if let Some(i) = self.group_index(h) {
+                if let Some(shown) = self.groups[i].shown(live, self.focused) {
+                    if !tiles.contains(&shown) {
+                        tiles.push(shown);
+                    }
+                }
+            } else {
+                tiles.push(h);
+            }
+        }
+        tiles
+    }
+
+    fn swap_tiles(&mut self, a: isize, b: isize) {
+        if self.groups.is_empty() {
+            swap_windows(&mut self.windows, a, b);
+            return;
+        }
+        let group = |h| {
+            self.group_index(h)
+                .map(|i| self.groups[i].members.clone())
+                .unwrap_or_else(|| vec![h])
+        };
+        let left = group(a);
+        let right = group(b);
+        if left.contains(&b) {
+            return;
+        }
+        let mut order = Vec::with_capacity(self.windows.len());
+        for &h in &self.windows {
+            if left.contains(&h) {
+                if h == left[0] {
+                    order.extend_from_slice(&right);
+                }
+            } else if right.contains(&h) {
+                if h == right[0] {
+                    order.extend_from_slice(&left);
+                }
+            } else {
+                order.push(h);
+            }
+        }
+        self.windows = order;
     }
 
     /// The strip's columns over `tiled`, tidied first, so a column op never
@@ -5320,6 +5451,7 @@ impl Manager {
     fn detach_window(&mut self, h: isize) -> Option<(usize, usize, bool)> {
         let (mi, wi) = self.locate(h)?;
         let scrolling = config::is_strip(self.layout(mi, wi));
+        let dwindle = self.layout(mi, wi) == "dwindle";
         let ws = self.monitors.get_mut(mi)?.workspaces.get_mut(wi)?;
         let was_floating = ws.floating.contains(&h);
         // Read before h leaves. h counts as tiled even when it is already
@@ -5333,9 +5465,18 @@ impl Manager {
                 .filter(|w| *w == h || live.contains(w))
                 .collect();
             ws.focus_after_removal(&tiled, h)
+        } else if dwindle && ws.focused == h {
+            ws.group_index(h).and_then(|i| {
+                ws.groups[i]
+                    .members
+                    .iter()
+                    .copied()
+                    .find(|&w| w != h && !unfocusable(w))
+            })
         } else {
             None
         };
+        ws.leave_group(h);
         ws.windows.retain(|&x| x != h);
         ws.floating.retain(|&x| x != h);
         ws.minimized.retain(|&x| x != h);
@@ -5382,6 +5523,35 @@ impl Manager {
         true
     }
 
+    // Cross-monitor tile moves keep a Dwindle group together. Explicit workspace
+    // sends use move_window directly because they address the focused window.
+    fn move_tile(&mut self, h: isize, to_mi: usize, to_wi: usize, at: Option<DropAt>) -> bool {
+        let Some((mi, wi)) = self.locate(h) else {
+            return false;
+        };
+        let ws = &self.monitors[mi].workspaces[wi];
+        if self.layout(mi, wi) == "dwindle" && self.layout(to_mi, to_wi) == "dwindle" && mi != to_mi
+        {
+            if let Some(i) = ws.group_index(h) {
+                let members = ws.groups[i].members.clone();
+                for (offset, &w) in members.iter().enumerate() {
+                    let pos = match at {
+                        Some(DropAt::Index(index)) => Some(DropAt::Index(index + offset)),
+                        _ => None,
+                    };
+                    if !self.move_window(w, to_mi, to_wi, pos) {
+                        return false;
+                    }
+                }
+                let dest = &mut self.monitors[to_mi].workspaces[to_wi];
+                dest.groups.push(WindowGroup { members, active: h });
+                dest.focused = h;
+                return true;
+            }
+        }
+        self.move_window(h, to_mi, to_wi, at)
+    }
+
     fn is_pinned(&self, h: isize) -> bool {
         self.pinned.contains(&h)
     }
@@ -5399,6 +5569,7 @@ impl Manager {
             self.pinned.remove(&h);
             false
         } else {
+            ws.leave_group(h);
             ws.floating.push(h);
             true
         }
@@ -6340,6 +6511,7 @@ fn distribute_workspaces(
         // the first workspace so they stay managed.
         while m.workspaces.len() > count {
             let extra = m.workspaces.pop().unwrap();
+            m.workspaces[0].groups.extend(extra.groups);
             m.workspaces[0].windows.extend(extra.windows);
             m.workspaces[0].floating.extend(extra.floating);
             m.workspaces[0].minimized.extend(extra.minimized);
@@ -7814,11 +7986,11 @@ struct PlaceMap {
 
 impl PlaceMap {
     unsafe fn new(mgr: &Manager, mi: usize, wi: usize) -> Self {
-        let Some(mon) = mgr
-            .monitors
-            .get(mi)
-            .filter(|_| config::is_strip(mgr.layout(mi, wi)))
-        else {
+        let Some(mon) = mgr.monitors.get(mi).filter(|m| {
+            config::is_strip(mgr.layout(mi, wi))
+                || (mgr.layout(mi, wi) == "dwindle"
+                    && m.workspaces.get(wi).is_some_and(|ws| !ws.groups.is_empty()))
+        }) else {
             return PlaceMap::default();
         };
         let all: Vec<RECT> = mgr.monitors.iter().map(|m| m.full).collect();
@@ -7834,7 +8006,15 @@ impl PlaceMap {
             hidden: mon
                 .workspaces
                 .get(wi)
-                .map(|ws| ws.strip.hidden_tabs(&tiled_windows(ws), ws.focused))
+                .map(|ws| {
+                    let live = tiled_windows(ws);
+                    if mgr.layout(mi, wi) == "dwindle" {
+                        let shown = ws.dwindle_tiles(&live);
+                        live.into_iter().filter(|h| !shown.contains(h)).collect()
+                    } else {
+                        ws.strip.hidden_tabs(&live, ws.focused)
+                    }
+                })
                 .unwrap_or_default(),
         }
     }
@@ -7969,7 +8149,42 @@ unsafe fn workspace_layout(mgr: &Manager, mi: usize, wi: usize) -> Vec<(isize, R
                 vertical,
             )
         }
-        _ => dwindle_layout(area, n, outer, inner, &ws.splits),
+        _ => {
+            if ws.groups.is_empty() {
+                Dwindle {
+                    area,
+                    outer,
+                    inner,
+                    count: n,
+                }
+                .tiles(&ws.splits, &ws.overrides)
+            } else {
+                let tiles = ws.dwindle_tiles(&tiled);
+                let grid = Dwindle {
+                    area,
+                    outer,
+                    inner,
+                    count: tiles.len(),
+                };
+                let rects = grid.tiles(&ws.splits, &ws.overrides);
+
+                let height = dpi_px(mgr.cfg.tab_bar_height, monitor_dpi(mon.hmon));
+                let mut placements = Vec::with_capacity(n);
+                for (h, mut rect) in tiles.into_iter().zip(rects) {
+                    if let Some(i) = ws.group_index(h) {
+                        rect.top += group_bar_height(rect, height);
+                        for &w in &ws.groups[i].members {
+                            if tiled.contains(&w) {
+                                placements.push((w, rect));
+                            }
+                        }
+                    } else {
+                        placements.push((h, rect));
+                    }
+                }
+                return placements;
+            }
+        }
     };
     if rects.len() < n {
         return Vec::new();
@@ -8470,23 +8685,15 @@ unsafe fn motion_extras(
 ) {
     let mon = &mgr.monitors[mi];
     let ws = &mon.workspaces[mon.active];
-    // Tab bars exist only on scrolling monitors. Found by class: they belong
+    // Find tab bars by class. They belong
     // to the main thread (TAB_WINS), and reading another thread's window
     // rect and GWLP_USERDATA sends it no message.
     if map.own.is_some() {
         // The bars' new slots, as tab_bars_build computes them after this
         // command (its no-tabs check included): a bar's last frame is where
         // (and how wide) it lands.
-        let (cols, slots) = if ws.strip.cols.values().any(|c| c.tabbed) {
-            let tiled = tiled_windows(ws);
-            let cols = ws.strip.columns(&tiled);
-            let tab_h = dpi_px(mgr.cfg.tab_bar_height, dpi);
-            let (tile, vertical) = mgr.strip_tile(mi, mon.active);
-            let out = strip_out(
-                &ws.strip, &tiled, ws.focused, tile, &mgr.cfg, tab_h, vertical,
-            );
-            let slots = tab_bar_slots(&ws.strip, &cols, ws.focused, &out, map);
-            (cols, slots)
+        let (cols, slots) = if !ws.groups.is_empty() || ws.strip.cols.values().any(|c| c.tabbed) {
+            workspace_tabs(mgr, mi, dpi, map)
         } else {
             Default::default()
         };
@@ -9011,25 +9218,29 @@ unsafe fn tile_slot(mgr: &Manager, h: isize) -> Option<(RECT, Vis)> {
     Some((raw, PlaceMap::new(mgr, mi, wi).vis(h, raw)))
 }
 
-/// Scroll `h`'s tile fully into view when it sits on an ACTIVE scrolling
-/// workspace and is not Full: a click on a peeking window, a parked one
-/// picked from the taskbar or Alt+Tab, an app activating itself
-/// (plan/scrolling.md "Focus"). `h` becomes that workspace's focus first, so
-/// the strip scrolls to it and a hidden tab shows. The retile is the
-/// animated one. A cheap no-op on every other layout.
-unsafe fn strip_reveal(mgr: &mut Manager, h: isize) {
-    let Some((mi, wi)) = mgr
-        .locate(h)
-        .filter(|&(mi, wi)| config::is_strip(mgr.layout(mi, wi)) && wi == mgr.monitors[mi].active)
-    else {
+/// Taskbar and Alt+Tab activation can select a parked window directly.
+unsafe fn reveal_tile(mgr: &mut Manager, h: isize) {
+    let Some((mi, wi)) = mgr.locate(h) else {
         return;
     };
-    if tile_slot(mgr, h).is_none_or(|(_, v)| v == Vis::Full) {
+    if !mgr.tiling || wi != mgr.monitors[mi].active {
         return;
     }
+    match mgr.layout(mi, wi) {
+        "dwindle" => {
+            let ws = &mut mgr.monitors[mi].workspaces[wi];
+            let Some(i) = ws.group_index(h) else { return };
+            if ws.groups[i].active == h && ws.focused == h {
+                return;
+            }
+            ws.groups[i].active = h;
+        }
+        layout
+            if config::is_strip(layout)
+                && tile_slot(mgr, h).is_some_and(|(_, v)| v != Vis::Full) => {}
+        _ => return,
+    }
     mgr.monitors[mi].workspaces[wi].focused = h;
-    // Before the retile: the motion ends each window's dim at global_focus
-    // (BarFocus arrives here without it).
     mgr.focused_mon = mi;
     ensure_visible(mgr, mi, wi);
     retile_monitor(mgr, mi);
@@ -9122,6 +9333,13 @@ unsafe fn active_window_rects(mgr: &Manager, mi: usize) -> Vec<(isize, RECT)> {
     }
     // A hidden window still has a rect: Alt+arrow picked the scratchpad. A
     // minimised one sits at about (-32000,-32000), a Left/Up winner at an edge.
+    if mgr.tiling
+        && mgr.active_layout(mi) == "dwindle"
+        && !mgr.monitors[mi].workspaces[a].groups.is_empty()
+    {
+        let map = PlaceMap::new(mgr, mi, a);
+        items.retain(|(h, _)| !map.hidden.contains(h));
+    }
     items.retain(|&(h, _)| !unfocusable(h));
     items
 }
@@ -13625,7 +13843,7 @@ unsafe fn minimize_focused_with(
         ensure_visible(mgr, mi, wi);
         retile_monitor(mgr, mi);
     } else if next != 0 {
-        strip_reveal(mgr, next);
+        reveal_tile(mgr, next);
     }
     if next != 0 {
         on_focus(mgr, next);
@@ -13736,6 +13954,92 @@ unsafe fn toggle_maximize_focused_with(
     }
 }
 
+unsafe fn dwindle_action(mgr: &mut Manager, action: &str, argument: &str) {
+    let (mi, wi, h) = mgr.focused();
+    if !mgr.tiling || h == 0 || mgr.layout(mi, wi) != "dwindle" {
+        return;
+    }
+    let mon = &mgr.monitors[mi];
+    let ws = &mon.workspaces[wi];
+    let live = tiled_windows(ws);
+    let tiles = ws.dwindle_tiles(&live);
+    let Some(index) = tiles.iter().position(|&t| t == h) else {
+        return;
+    };
+    let (area, outer) = mon.tile_area();
+    let grid = Dwindle {
+        area,
+        outer,
+        inner: mgr.cfg.inner_gap,
+        count: tiles.len(),
+    };
+    let mut focus = None;
+    match action {
+        "toggle_group" => mgr.monitors[mi].workspaces[wi].toggle_group(h),
+        "leave_group" => mgr.monitors[mi].workspaces[wi].leave_group(h),
+        "group_next" | "group_prev" => {
+            let Some(i) = ws.group_index(h) else { return };
+            let Some(target) = ws.groups[i].cycle(&live, h, action == "group_next") else {
+                return;
+            };
+            let ws = &mut mgr.monitors[mi].workspaces[wi];
+            ws.groups[i].active = target;
+            ws.focused = target;
+            focus = Some(target);
+        }
+        "group_left" | "group_right" | "group_up" | "group_down" => {
+            let dir = match action {
+                "group_left" => Dir::Left,
+                "group_right" => Dir::Right,
+                "group_up" => Dir::Up,
+                _ => Dir::Down,
+            };
+            let items: Vec<_> = tiles
+                .iter()
+                .copied()
+                .zip(grid.tiles(&ws.splits, &ws.overrides))
+                .collect();
+            if index >= items.len() {
+                return;
+            }
+            let Some(target) = pick_directional(&items, index, dir) else {
+                return;
+            };
+            let other = items[target].0;
+            let ws = &mut mgr.monitors[mi].workspaces[wi];
+            if ws.group_index(h).is_none() && ws.group_index(other).is_some() {
+                ws.join_group(other, h);
+            } else {
+                ws.join_group(h, other);
+            }
+        }
+        _ => {
+            let edit = match action {
+                "swap_split" => SplitEdit::Swap,
+                "toggle_split" => SplitEdit::Rotate,
+                "resize_width" | "resize_height" => {
+                    let Ok(px) = argument.parse::<i32>() else {
+                        return;
+                    };
+                    let axis = if action == "resize_width" {
+                        Axis::Width
+                    } else {
+                        Axis::Height
+                    };
+                    SplitEdit::Resize(axis, px)
+                }
+                _ => return,
+            };
+            let ws = &mut mgr.monitors[mi].workspaces[wi];
+            grid.edit(&mut ws.splits, &mut ws.overrides, index, edit);
+        }
+    }
+    retile_monitor(mgr, mi);
+    if let Some(target) = focus {
+        focus_and_settle(mgr, target);
+    }
+}
+
 /// One named action with its argument: the vocabulary extra hotkeys and
 /// bar clicks share (`switch_workspace 3`, `launch wt`, `launcher`...), so
 /// a name means the same wherever it is written. Manager thread.
@@ -13788,6 +14092,9 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
             mgr.pending_launch_mon = cursor_hmon();
             launch(argument);
         }
+        "resize_width" | "resize_height" | "swap_split" | "toggle_split" | "toggle_group"
+        | "leave_group" | "group_next" | "group_prev" | "group_left" | "group_right"
+        | "group_up" | "group_down" => dwindle_action(mgr, action, argument),
         "minimize" => minimize_focused(mgr),
         "restore_last" => restore_last_minimized(mgr),
         "toggle_maximize" => toggle_maximize_focused(mgr),
@@ -14327,7 +14634,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     // A clicked peeking tile, a parked one picked from the
                     // taskbar or Alt+Tab: scroll it into view. Our own
                     // focus_window echoes find it Full and do nothing.
-                    strip_reveal(mgr, h);
+                    reveal_tile(mgr, h);
                 } else {
                     // The OS foregrounded a window on a hidden workspace (an app
                     // activated it — link opened in the browser, taskbar click).
@@ -14351,7 +14658,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     {
                         mgr.focused_mon = mi;
                         mgr.monitors[mi].workspaces[wi].focused = root;
-                        strip_reveal(mgr, root);
+                        reveal_tile(mgr, root);
                         unpark_window(h, None, false);
                     }
                 }
@@ -14369,7 +14676,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 if wi != mgr.monitors[mi].active {
                     switch_monitor_workspace(mgr, mi, wi);
                 } else {
-                    strip_reveal(mgr, h);
+                    reveal_tile(mgr, h);
                 }
                 // focus_window's SW_SHOW leaves a minimised window minimised.
                 // Restored here, after the switch: on a hidden workspace a
@@ -14435,7 +14742,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // App button clicked: focus that window (same effect as clicking
             // it, so a parked strip tile scrolls into view first).
             if IsWindow(hwnd_from(h)).as_bool() {
-                strip_reveal(mgr, h);
+                reveal_tile(mgr, h);
                 focus_window(h);
             }
         }
@@ -14578,6 +14885,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             let mi = mgr.focused_mon;
             let a = mgr.monitors[mi].active;
             if let Some(target) = focus_step(&mgr.monitors[mi].workspaces[a], d) {
+                reveal_tile(mgr, target);
                 mgr.monitors[mi].workspaces[a].focused = target;
                 focus_window(target);
                 bump_follow_settle();
@@ -14593,7 +14901,16 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             if let Some(idx) = focused_index(&mgr.monitors[mi].workspaces[a]) {
                 if len > 1 {
                     let ni = (idx as i32 + d).rem_euclid(len as i32) as usize;
-                    mgr.monitors[mi].workspaces[a].windows.swap(idx, ni);
+                    if mgr.active_layout(mi) == "dwindle" {
+                        let ws = &mut mgr.monitors[mi].workspaces[a];
+                        let tiles = ws.dwindle_tiles(&tiled_windows(ws));
+                        if let Some(i) = tiles.iter().position(|&h| h == ws.focused) {
+                            let j = (i as i32 + d).rem_euclid(tiles.len() as i32) as usize;
+                            ws.swap_tiles(tiles[i], tiles[j]);
+                        }
+                    } else {
+                        mgr.monitors[mi].workspaces[a].windows.swap(idx, ni);
+                    }
                     retile_monitor(mgr, mi);
                 }
             }
@@ -14628,7 +14945,17 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
             if let Some(idx) = focused_index(&mgr.monitors[mi].workspaces[a]) {
                 if idx != 0 {
-                    mgr.monitors[mi].workspaces[a].windows.swap(0, idx);
+                    let dwindle = mgr.active_layout(mi) == "dwindle";
+                    let ws = &mut mgr.monitors[mi].workspaces[a];
+                    if dwindle {
+                        let tiles = ws.dwindle_tiles(&tiled_windows(ws));
+                        if let Some(&first) = tiles.first().filter(|_| tiles.contains(&ws.focused))
+                        {
+                            ws.swap_tiles(first, ws.focused);
+                        }
+                    } else {
+                        ws.windows.swap(0, idx);
+                    }
                     retile_monitor(mgr, mi);
                 }
             }
@@ -14656,12 +14983,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // something useful here too (master_ratio is unused by dwindle).
                 let a = mgr.monitors[mi].active;
                 let ws = &mgr.monitors[mi].workspaces[a];
-                let tiled: Vec<isize> = ws
-                    .windows
-                    .iter()
-                    .copied()
-                    .filter(|h| !ws.floating.contains(h) && !IsIconic(hwnd_from(*h)).as_bool())
-                    .collect();
+                let tiled = ws.dwindle_tiles(&tiled_windows(ws));
                 let n = tiled.len();
                 if n >= 2 {
                     if let Some(idx) = tiled.iter().position(|&h| h == ws.focused) {
@@ -15072,7 +15394,11 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     target
                 };
                 if let Some(t) = target {
-                    swap_windows(&mut mgr.monitors[to_mi].workspaces[from_a].windows, h, t);
+                    if mgr.layout(to_mi, from_a) == "dwindle" {
+                        mgr.monitors[to_mi].workspaces[from_a].swap_tiles(h, t);
+                    } else {
+                        swap_windows(&mut mgr.monitors[to_mi].workspaces[from_a].windows, h, t);
+                    }
                 }
                 mgr.monitors[from_mi].workspaces[from_a].focused = h;
                 mgr.focused_mon = from_mi;
@@ -15093,7 +15419,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                         })
                         .map(DropAt::Index)
                 };
-                if !mgr.move_window(h, to_mi, to_a, at) {
+                if !mgr.move_tile(h, to_mi, to_a, at) {
                     return;
                 }
                 mgr.focused_mon = to_mi;
@@ -15278,17 +15604,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 retile_drop(mgr, mi);
                 return;
             }
-            // Tiled order must match what retile_monitor / dwindle_layout use.
-            let tiled: Vec<isize> = mgr.monitors[mi].workspaces[wi]
-                .windows
-                .iter()
-                .copied()
-                .filter(|w| {
-                    !mgr.monitors[mi].workspaces[wi].floating.contains(w)
-                        && !IsIconic(hwnd_from(*w)).as_bool()
-                })
-                .collect();
-            let n = tiled.len();
+            let tiled = tiled_windows(&mgr.monitors[mi].workspaces[wi]);
             if mgr.layout(mi, wi) == "master" {
                 // Master width sets the ratio; stack windows snap back.
                 if tiled.first() == Some(&h) {
@@ -15296,22 +15612,28 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     let mw = (r.right - r.left).max(1);
                     mgr.cfg.master_ratio = (mw as f32 / total as f32).clamp(0.15, 0.85);
                 }
-            } else if let Some(idx) = (mgr.layout(mi, wi) == "dwindle")
-                .then(|| tiled.iter().position(|&w| w == h))
-                .flatten()
-            {
-                // Dwindle: edit the split ratio so neighbours reflow to fill.
-                // Dwindle only: grid, columns, monocle and floating keep
-                // their tiles, so a drag there snaps back.
-                resize_dwindle(
-                    &mut mgr.monitors[mi].workspaces[wi].splits,
-                    wa,
-                    n,
-                    outer,
-                    mgr.cfg.inner_gap,
-                    idx,
-                    r,
-                );
+            } else if mgr.layout(mi, wi) == "dwindle" {
+                let hmon = mgr.monitors[mi].hmon;
+                let ws = &mut mgr.monitors[mi].workspaces[wi];
+                let tiles = ws.dwindle_tiles(&tiled);
+                if let Some(idx) = tiles.iter().position(|&w| w == h) {
+                    let grid = Dwindle {
+                        area: wa,
+                        outer,
+                        inner: mgr.cfg.inner_gap,
+                        count: tiles.len(),
+                    };
+                    let mut frame = r;
+                    if ws.group_index(h).is_some() {
+                        frame.top -= dpi_px(mgr.cfg.tab_bar_height, monitor_dpi(hmon));
+                    }
+                    grid.edit(
+                        &mut ws.splits,
+                        &mut ws.overrides,
+                        idx,
+                        SplitEdit::Drag(frame),
+                    );
+                }
             }
             retile_drop(mgr, mi);
         }
@@ -15375,11 +15697,16 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             if let Some(ti) = picked {
                 // Swap order with the neighbour in that direction.
                 let target = items[ti].0;
+                let dwindle = mgr.active_layout(mi) == "dwindle";
                 let ws = &mut mgr.monitors[mi].workspaces[a];
                 let ia = ws.windows.iter().position(|&w| w == h);
                 let ib = ws.windows.iter().position(|&w| w == target);
                 if let (Some(ia), Some(ib)) = (ia, ib) {
-                    ws.windows.swap(ia, ib);
+                    if dwindle {
+                        ws.swap_tiles(h, target);
+                    } else {
+                        ws.windows.swap(ia, ib);
+                    }
                 }
                 retile_monitor(mgr, mi);
                 if mgr.cfg.cursor_follows_focus {
@@ -15438,6 +15765,25 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         | Cmd::MaximizeColumn
         | Cmd::ColumnEdge { .. } => {}
         Cmd::TabClick(w, i) => {
+            if let Some((mi, wi)) = mgr.locate(w).filter(|&(mi, wi)| {
+                mgr.tiling && mgr.monitors[mi].active == wi && mgr.active_layout(mi) == "dwindle"
+            }) {
+                let ws = &mgr.monitors[mi].workspaces[wi];
+                let Some(g) = ws.group_index(w) else { return };
+                let live = tiled_windows(ws);
+                if let Some(target) = ws.groups[g]
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|t| live.contains(t))
+                    .nth(i)
+                {
+                    mgr.focused_mon = mi;
+                    reveal_tile(mgr, target);
+                    focus_window(target);
+                }
+                return;
+            }
             // Focus tab `i` of `w`'s column. The bar may be a frame behind
             // (a tab closed meanwhile): anything that no longer resolves is
             // dropped.
@@ -15454,7 +15800,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // the focus (so the shown tab), the strip scrolls a peeking
                 // column in, and the cursor stays on the tab bar for the
                 // next click instead of warping to the window.
-                strip_reveal(mgr, t);
+                reveal_tile(mgr, t);
                 focus_window(t);
             }
         }
@@ -15473,7 +15819,7 @@ unsafe fn focus_adjacent_monitor(mgr: &mut Manager, mi: usize, dir: Dir) {
     if f != 0 {
         mgr.monitors[to_mi].workspaces[ta].focused = f;
         // Before the warp, which skips a parked tile.
-        strip_reveal(mgr, f);
+        reveal_tile(mgr, f);
         focus_window(f);
         if mgr.cfg.cursor_follows_focus {
             center_cursor_on(mgr, f);
@@ -15488,7 +15834,7 @@ unsafe fn move_to_adjacent_monitor(mgr: &mut Manager, mi: usize, h: isize, dir: 
         return;
     };
     let ta = mgr.monitors[to_mi].active;
-    if !mgr.move_window(h, to_mi, ta, None) {
+    if !mgr.move_tile(h, to_mi, ta, None) {
         return;
     }
     mgr.focused_mon = to_mi;
@@ -19589,10 +19935,59 @@ fn tab_bar_slots(
     slots
 }
 
-/// The tab bars to show now: each on-screen tabbed column of the active
-/// workspace of every scrolling monitor, while tiling. Hidden workspaces,
-/// other layouts and tiling off have none, so their bars go with the next
-/// sync. Window reads (title, exe) only for tabbed columns.
+fn group_bar_height(rect: RECT, requested: i32) -> i32 {
+    requested.min((rect.bottom - rect.top - 1).max(0))
+}
+
+type TabSlots = (Vec<Vec<isize>>, Vec<(usize, RECT, usize)>);
+
+unsafe fn workspace_tabs(mgr: &Manager, mi: usize, dpi: u32, map: &PlaceMap) -> TabSlots {
+    let mon = &mgr.monitors[mi];
+    let ws = &mon.workspaces[mon.active];
+    let live = tiled_windows(ws);
+    let tab_h = dpi_px(mgr.cfg.tab_bar_height, dpi);
+    if mgr.active_layout(mi) == "dwindle" {
+        let tiles = ws.dwindle_tiles(&live);
+        let (area, outer) = mon.tile_area();
+        let grid = Dwindle {
+            area,
+            outer,
+            inner: mgr.cfg.inner_gap,
+            count: tiles.len(),
+        };
+        let mut cols = Vec::new();
+        let mut slots = Vec::new();
+        for (shown, mut rect) in tiles.into_iter().zip(grid.tiles(&ws.splits, &ws.overrides)) {
+            let Some(i) = ws.group_index(shown) else {
+                continue;
+            };
+            let members: Vec<_> = ws.groups[i]
+                .members
+                .iter()
+                .copied()
+                .filter(|h| live.contains(h))
+                .collect();
+            rect.bottom = rect.top + group_bar_height(rect, tab_h);
+            if rect.bottom <= rect.top {
+                continue;
+            }
+            if let Some(active) = members.iter().position(|&w| w == shown) {
+                slots.push((cols.len(), rect, active));
+                cols.push(members);
+            }
+        }
+        return (cols, slots);
+    }
+    let cols = ws.strip.columns(&live);
+    let (tile, vertical) = mgr.strip_tile(mi, mon.active);
+    let out = strip_out(
+        &ws.strip, &live, ws.focused, tile, &mgr.cfg, tab_h, vertical,
+    );
+    let slots = tab_bar_slots(&ws.strip, &cols, ws.focused, &out, map);
+    (cols, slots)
+}
+
+/// Build bars only for visible Dwindle groups and tabbed strip columns.
 unsafe fn tab_bars_build(mgr: &Manager) -> Vec<TabBarData> {
     let mut bars = Vec::new();
     if !mgr.tiling {
@@ -19601,23 +19996,17 @@ unsafe fn tab_bars_build(mgr: &Manager) -> Vec<TabBarData> {
     let r = bar_roles(&mgr.cfg, THEME_LIGHT.load(Ordering::Relaxed));
     let colors = (r.bg, r.fg, r.accent, r.muted);
     for (mi, m) in mgr.monitors.iter().enumerate() {
-        // The no-tabs case (nearly always) costs a scan of the column metadata.
-        let Some(ws) = m.workspaces.get(m.active).filter(|ws| {
-            config::is_strip(mgr.active_layout(mi)) && ws.strip.cols.values().any(|c| c.tabbed)
-        }) else {
+        let ws = &m.workspaces[m.active];
+        let layout = mgr.active_layout(mi);
+        if !(layout == "dwindle" && !ws.groups.is_empty()
+            || config::is_strip(layout) && ws.strip.cols.values().any(|c| c.tabbed))
+        {
             continue;
-        };
-        let tiled = tiled_windows(ws);
-        let cols = ws.strip.columns(&tiled);
+        }
         let dpi = monitor_dpi(m.hmon);
-        // The same physical height workspace_layout leaves room for.
-        let tab_h = dpi_px(mgr.cfg.tab_bar_height, dpi);
-        let (tile, vertical) = mgr.strip_tile(mi, m.active);
-        let out = strip_out(
-            &ws.strip, &tiled, ws.focused, tile, &mgr.cfg, tab_h, vertical,
-        );
         let map = PlaceMap::new(mgr, mi, m.active);
-        for (ci, rect, active) in tab_bar_slots(&ws.strip, &cols, ws.focused, &out, &map) {
+        let (cols, slots) = workspace_tabs(mgr, mi, dpi, &map);
+        for (ci, rect, active) in slots {
             // The bar's icon size, so the icons share its cache entries (and
             // nothing a size change retires stays behind); none if too tall.
             let icon_px = dpi_px(BAR_ICON_PX_CFG.load(Ordering::Relaxed), dpi);
@@ -20973,6 +21362,9 @@ fn strip_after_command(mgr: &mut Manager) {
     {
         let f = ws.focused;
         ws.strip.note_focus(f);
+        if let Some(i) = ws.group_index(f) {
+            ws.groups[i].active = f;
+        }
     }
     let rects: Vec<RECT> = mgr
         .monitors
@@ -30889,6 +31281,86 @@ mod tests {
             focus_became_empty(before, mgr.focused()),
             "empty to empty workspace"
         );
+    }
+
+    #[test]
+    fn dwindle_groups_keep_their_slot_on_move_close_and_silent_send() {
+        let mut mgr = test_manager(2, 2);
+        mgr.cfg.layout = "dwindle".into();
+        for h in 1..=5 {
+            add(&mut mgr, 0, 0, h, false);
+        }
+        let ws = &mut mgr.monitors[0].workspaces[0];
+        ws.focused = 2;
+        ws.toggle_group(2);
+        ws.join_group(2, 3);
+        ws.join_group(2, 4);
+        ws.focused = 3;
+        assert_eq!(ws.groups[0].cycle(&[2, 3, 4], 3, true), Some(4));
+        assert_eq!(ws.groups[0].cycle(&[2, 3, 4], 2, false), Some(4));
+        assert_eq!(ws.groups[0].cycle(&[2, 4], 2, true), Some(4));
+        assert_eq!(ws.groups[0].cycle(&[2], 2, true), None);
+        assert_eq!(ws.dwindle_tiles(&ws.windows), [1, 3, 5]);
+        ws.swap_tiles(3, 5);
+        assert_eq!(ws.windows, [1, 5, 2, 3, 4]);
+        assert_eq!(ws.dwindle_tiles(&[1, 5, 2, 4]), [1, 5, 2]);
+        assert!(mgr.move_tile(3, 1, 0, None));
+        assert_eq!(mgr.monitors[1].workspaces[0].windows, [2, 3, 4]);
+        assert!(mgr.monitors[0].workspaces[0].groups.is_empty());
+        mgr.detach_window(3);
+        assert_eq!(mgr.monitors[1].workspaces[0].focused, 2);
+        mgr.cfg.follow_window_on_move = false;
+        assert!(mgr.send_to_workspace(2, 1, 1));
+        assert!(mgr.monitors[1].workspaces[0].groups.is_empty());
+        assert_eq!(mgr.monitors[1].workspaces[0].focused, 4);
+        assert_model_sound(&mgr, &[1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn dwindle_tabs_share_a_tile_and_park_only_inactive_members() {
+        let mut mgr = test_manager(1, 1);
+        mgr.cfg.layout = "dwindle".into();
+        mgr.cfg.animations = false;
+        let windows = [
+            test_window(100, 100),
+            test_window(100, 100),
+            test_window(100, 100),
+        ];
+        let [a, b, c] = windows.map(|w| w.0 as isize);
+        for h in [a, b, c] {
+            add(&mut mgr, 0, 0, h, false);
+        }
+        let ws = &mut mgr.monitors[0].workspaces[0];
+        ws.focused = b;
+        // The test owns all three hidden windows and never gives them keyboard focus.
+        unsafe {
+            run_action(&mut mgr, "toggle_group", "");
+            run_action(&mut mgr, "group_down", "");
+            let dpi = monitor_dpi(mgr.monitors[0].hmon);
+            let map = PlaceMap::new(&mgr, 0, 0);
+            let rects = workspace_layout(&mgr, 0, 0);
+            assert_eq!(rects[1].1, rects[2].1);
+            assert_eq!(map.hidden, [c]);
+            let (tabs, slots) = workspace_tabs(&mgr, 0, dpi, &map);
+            assert_eq!(tabs, [vec![b, c]]);
+            assert_eq!(slots[0].2, 0);
+            assert_eq!(slots[0].1.bottom, rects[1].1.top);
+            assert_eq!(slots[0].1.left, rects[1].1.left);
+            assert_eq!(active_window_rects(&mgr, 0).len(), 2);
+            mgr.monitors[0].workspaces[0].focused = c;
+            let map = PlaceMap::new(&mgr, 0, 0);
+            assert_eq!(map.hidden, [b]);
+            assert_eq!(workspace_tabs(&mgr, 0, dpi, &map).1[0].2, 1);
+            assert_eq!(workspace_layout(&mgr, 0, 0), rects);
+            mgr.flip_floating(0, 0, c);
+            assert!(PlaceMap::new(&mgr, 0, 0).hidden.is_empty());
+            assert!(mgr.monitors[0].workspaces[0].groups.is_empty());
+            for window in windows {
+                last_sent_forget(window.0 as isize);
+                slot_forget(window.0 as isize);
+                let _ = DestroyWindow(window);
+            }
+        }
     }
 
     #[test]

@@ -86,7 +86,25 @@ The default is `true`.
 | Alt+M / Alt+Shift+M | Minimize / restore the last minimized window here |
 | Alt+Shift+F | Maximize or restore |
 | Alt+Q | Close |
-| Alt+- / Alt+= | Shrink or grow the current split |
+| Alt+- / Alt+= | Decrease or increase width by 50 pixels |
+| Alt+Shift+- / Alt+Shift+= | Decrease or increase height by 50 pixels |
+| Alt+Shift+X / Alt+Shift+Y | Swap sides / rotate the focused split |
+| Alt+Shift+G | Start or dissolve a group |
+| Ctrl+Alt+Shift+Arrow | Pull the neighboring window into the group |
+| Alt+[ / Alt+] | Select the previous or next tab |
+| Alt+Semicolon | Remove the active tab from its group |
+
+The split and group shortcuts work in Dwindle. Resizing uses the nearest
+split along the requested axis. If a window already spans that axis, the
+shortcut leaves it alone. Change the signed pixel arguments of `resize_width`
+and `resize_height` to adjust the step.
+
+To group two windows, focus one, press Alt+Shift+G, then press
+Ctrl+Alt+Shift+Arrow toward the other. If only the neighbor has a group,
+the focused window joins it. Click a tab or use the brackets to switch.
+Moving or resizing a group affects its whole tile. Sending a window to a
+workspace or floating it removes just that tab. A group dissolves when one
+member remains. Groups and split overrides last for the current session.
 
 Float a window before pinning it. A pin keeps the window on its monitor as
 you change workspaces. Other windows can still cover it. Tiling it again,
